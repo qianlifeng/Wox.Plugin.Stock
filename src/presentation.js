@@ -1,5 +1,5 @@
 const { spawn } = require("child_process")
-const { PROVIDERS } = require("./providers")
+const { PROVIDERS, currencyForMarket } = require("./providers")
 
 const PLUGIN_ICON_SVG = "<svg xmlns='http://www.w3.org/2000/svg' width='48' height='48' viewBox='0 0 48 48'><rect width='48' height='48' rx='14' fill='#1a4a5c'/><path d='M15 14v22M24 11v26M33 8v24' fill='none' stroke='#cbd5e1' stroke-width='2' stroke-linecap='round'/><rect x='11.5' y='21' width='7' height='9' rx='1.5' fill='#fb7185'/><rect x='20.5' y='17' width='7' height='11' rx='1.5' fill='#34d399'/><rect x='29.5' y='13' width='7' height='13' rx='1.5' fill='#6ee7b7'/></svg>"
 const DOWN_ICON_SVG = "<svg xmlns='http://www.w3.org/2000/svg' width='48' height='48' viewBox='0 0 48 48'><rect width='48' height='48' rx='14' fill='#1a4a5c'/><path d='M15 10v24M24 12v26M33 16v20' fill='none' stroke='#cbd5e1' stroke-width='2' stroke-linecap='round'/><rect x='11.5' y='14' width='7' height='13' rx='1.5' fill='#fda4af'/><rect x='20.5' y='18' width='7' height='11' rx='1.5' fill='#fb7185'/><rect x='29.5' y='22' width='7' height='9' rx='1.5' fill='#e11d48'/></svg>"
@@ -19,29 +19,36 @@ function primaryHotkey(key) {
 const SORT_DEFAULT = "default"
 const SORT_CHANGE_DESC = "desc"
 const SORT_CHANGE_ASC = "asc"
+const POSITION_SORTS = {
+  profit_desc: { metric: "profit", direction: -1 },
+  profit_asc: { metric: "profit", direction: 1 },
+  return_desc: { metric: "returnPercent", direction: -1 },
+  return_asc: { metric: "returnPercent", direction: 1 }
+}
 
-function selectedSort(query) {
+function selectedSort(query, watchlist) {
   const refinements = (query && (query.Refinements || query.refinements)) || {}
   const value = refinements.sort
+  if (watchlist && Object.hasOwn(POSITION_SORTS, value)) return value
   return value === SORT_CHANGE_DESC || value === SORT_CHANGE_ASC ? value : SORT_DEFAULT
 }
 
-// orderQuoteRows keeps search or watchlist order unless the sort is by change percent.
-// Quotes without a percent stay at the end.
 function orderQuoteRows(instruments, quotes, sort) {
   const rows = instruments.map((instrument, index) => ({ instrument, quote: quotes[index] || null, index }))
-  if (sort !== SORT_CHANGE_DESC && sort !== SORT_CHANGE_ASC) return rows
-  const direction = sort === SORT_CHANGE_ASC ? 1 : -1
-  rows.sort((left, right) => {
-    const leftPercent = left.quote && Number.isFinite(left.quote.changePercent) ? left.quote.changePercent : null
-    const rightPercent = right.quote && Number.isFinite(right.quote.changePercent) ? right.quote.changePercent : null
-    if (leftPercent === null && rightPercent === null) return left.index - right.index
-    if (leftPercent === null) return 1
-    if (rightPercent === null) return -1
-    if (leftPercent === rightPercent) return left.index - right.index
-    return (leftPercent - rightPercent) * direction
+  const positionSort = POSITION_SORTS[sort]
+  if (!positionSort && sort !== SORT_CHANGE_DESC && sort !== SORT_CHANGE_ASC) return rows
+  const direction = positionSort?.direction ?? (sort === SORT_CHANGE_ASC ? 1 : -1)
+  const keys = rows.map(({ instrument, quote }) => {
+    const value = positionSort ? positionPerformance(instrument, quote)?.[positionSort.metric] : quote?.changePercent
+    if (Number.isFinite(value)) return { group: 0, value }
+    // Held stocks awaiting a quote or cost precede stocks without a position.
+    return { group: positionSort && !(Number(instrument.shares) > 0) ? 2 : 1, value: 0 }
   })
-  return rows
+  return rows.sort((left, right) => {
+    const a = keys[left.index]
+    const b = keys[right.index]
+    return a.group - b.group || (a.value - b.value) * direction || left.index - right.index
+  })
 }
 
 function queryText(query) {
@@ -93,22 +100,56 @@ function signedFixed(value, digits) {
   return value > 0 ? `+${text}` : text
 }
 
-function quoteBadgeTexts(quote, labels) {
-  if (!quote) return ["", "", ""]
-  const percent = signedFixed(quote.changePercent, 2)
-  const extended = quote.extended && signedFixed(quote.extended.changePercent, 2)
-  const session = quote.extended && (quote.extended.session === "pre" ? labels.session_pre : labels.session_post)
-  return [formatFixed(quote.price, 2), percent ? `${percent}%` : "", extended ? `${session} ${extended}%` : ""]
+function priceSymbol(currency) {
+  return { USD: "$", HKD: "HK$", CNY: "¥" }[currency] || `${currency} `
 }
 
-function quoteBadgeWidths(quotes, labels) {
-  const widths = [0, 0, 0]
-  for (const quote of quotes) {
-    quoteBadgeTexts(quote, labels).forEach((text, index) => {
+function positionPerformance(item, quote) {
+  const shares = Number(item.shares)
+  if (!item.avgCost || !(shares > 0) || !Number.isFinite(quote?.price)) return null
+  const cost = Number(item.avgCost)
+  const difference = quote.price - cost
+  const profit = difference * shares
+  if (!Number.isFinite(profit)) return null
+  return { profit, returnPercent: cost > 0 ? difference / cost * 100 : null }
+}
+
+function positionBadges(item, quote) {
+  const badges = [{ text: "" }, { text: "" }]
+  if (!item || (!item.avgCost && !item.shares)) return badges
+  const symbol = priceSymbol(quote?.currency || currencyForMarket(item.market))
+  badges[0].text = `${item.shares || "—"}@${item.avgCost ? symbol + item.avgCost : "—"}`
+  const performance = positionPerformance(item, quote)
+  if (!performance) return badges
+  const { profit, returnPercent } = performance
+  const amount = Math.abs(profit).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+  const percent = signedFixed(returnPercent, 2)
+  const sign = profit > 0 ? "+" : profit < 0 ? "-" : ""
+  badges[1] = { text: `${sign}${symbol}${amount}${percent ? ` (${percent}%)` : ""}`, change: profit }
+  return badges
+}
+
+function quoteBadges(holding, quote, labels) {
+  const percent = signedFixed(quote?.changePercent, 2)
+  const extended = quote?.extended
+  const extendedPercent = signedFixed(extended?.changePercent, 2)
+  const session = extended?.session === "pre" ? labels.session_pre : labels.session_post
+  return [
+    ...positionBadges(holding, quote),
+    { text: formatFixed(quote?.price, 2) },
+    { text: percent ? `${percent}%` : "", change: quote?.change },
+    { text: extendedPercent ? `${session} ${extendedPercent}%` : "", change: extended?.change, session: extended?.session }
+  ]
+}
+
+function quoteBadgeWidths(rows) {
+  const widths = [0, 0, 0, 0, 0]
+  for (const badges of rows) {
+    badges.forEach(({ text, session }, index) => {
       if (!text) return
       // Wox does not expose text measurement to plugins; reserve conservative glyph advances.
-      const textWidth = Array.from(text).reduce((sum, char) => sum + (char.codePointAt(0) > 127 ? 12 : char === "." || char === " " ? 4 : char === "%" ? 10 : 7), 0)
-      widths[index] = Math.max(widths[index], Math.ceil(textWidth + (index === 2 ? 22 : 14)))
+      const textWidth = Array.from(text).reduce((sum, char) => sum + (char.codePointAt(0) > 127 ? 12 : char === "." || char === " " ? 4 : char === "%" || char === "@" ? 10 : 7), 0)
+      widths[index] = Math.max(widths[index], Math.ceil(textWidth + (session ? 22 : 14)))
     })
   }
   return widths
@@ -148,4 +189,4 @@ function contextData(instrument) {
 }
 
 
-module.exports = { ACTION_COPY_ICON, ACTION_OPEN_ICON, ACTION_ADD_ICON, ACTION_DELETE_ICON, SORT_DEFAULT, SORT_CHANGE_DESC, SORT_CHANGE_ASC, primaryHotkey, selectedSort, orderQuoteRows, queryText, formatRelativeTime, badgeSVG, quoteBadgeTexts, quoteBadgeWidths, formatFixed, signedFixed, logoIcon, quoteIcon, openExternal, contextData }
+module.exports = { ACTION_COPY_ICON, ACTION_OPEN_ICON, ACTION_ADD_ICON, ACTION_DELETE_ICON, SORT_DEFAULT, SORT_CHANGE_DESC, SORT_CHANGE_ASC, POSITION_SORTS, primaryHotkey, selectedSort, orderQuoteRows, queryText, formatRelativeTime, badgeSVG, priceSymbol, positionBadges, quoteBadges, quoteBadgeWidths, formatFixed, signedFixed, logoIcon, quoteIcon, openExternal, contextData }

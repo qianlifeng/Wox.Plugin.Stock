@@ -20,7 +20,7 @@ test("history converts market symbols and ignores missing samples", async () => 
 
 test("period choices request their matching history ranges", async () => {
   const fetch = jest.fn().mockResolvedValue(response())
-  for (const [period, query] of [["intraday", "range=1d&interval=5m"], ["week", "range=5d&interval=30m"], ["month", "range=1mo&interval=1d"], ["year", "range=1y&interval=1d"]]) {
+  for (const [period, query] of [["intraday", "range=1d&interval=5m"], ["week", "range=5d&interval=30m"], ["month", "range=1mo&interval=1d"], ["year", "range=1y&interval=1d"], ["fiveYears", "range=5y&interval=1wk"]]) {
     await getHistory(instrument, period, fetch)
     expect(fetch.mock.calls.at(-1)[0]).toContain(query)
   }
@@ -32,11 +32,11 @@ test("chart follows quote direction and displays currency", async () => {
     const quote = { price: 12, change, changePercent: change, currency: "HKD" }
     const detail = createDetail(stock, instrument, quote, "stock", "en_US")
     await detail.Preview.OnWoxViewEvent(ctx, { Type: "show" })
-    const content = JSON.parse(stock.api.UpdateResult.mock.calls.at(-1)[1].Preview.PreviewData).root.children[0]
-    const chart = content.children[2].children[1]
+    const content = JSON.parse(stock.api.UpdateResult.mock.calls.at(-1)[1].Preview.PreviewData).root
+    const chart = content.children[1].children[0].children[0].children[0]
     expect(chart.props.style.color).toBe(color)
     expect(chart.props.chart.valueSuffix).toBe(" HKD")
-    expect(content.children[0].children[2].children[1].props.text).toBe(`${change > 0 ? "+" : ""}${change.toFixed(2)} (${change > 0 ? "+" : ""}${change.toFixed(2)}%)`)
+    expect(content.children[0].children[2].children[0].children[1].props.text).toBe(`${change > 0 ? "+" : ""}${change.toFixed(2)} (${change > 0 ? "+" : ""}${change.toFixed(2)}%)`)
   }
 })
 
@@ -54,13 +54,21 @@ test("detail returns a loading preview before fetching, then renders history and
   const change = stock.api.ChangeQuery.mock.calls[0][1]
   stock.cachedQuote = () => quote
   const details = await stock.query(ctx, { RawQuery: change.QueryText, TriggerKeyword: "stock", Command: "detail", Search: "00700", ContextData: change.ContextData })
+  expect(details.Refinements).toMatchObject([{
+    Id: "period", Type: "singleSelect", Hotkey: process.platform === "darwin" ? "cmd+t" : "ctrl+t",
+    Persist: false, DefaultValue: ["year"]
+  }])
+  expect(details.Refinements[0].Options.map(option => option.Value)).toEqual(["intraday", "week", "month", "year", "fiveYears"])
   expect(details.Layout.ResultPreviewWidthRatio).toBe(0)
   const preview = details.Results[0].Preview
   expect(preview.PreviewType).toBe("woxview")
   const loadingTree = JSON.parse(preview.PreviewData).root
+  expect(loadingTree.type).toBe("column")
   expect(loadingTree.props.style.alignItems).toBe("stretch")
-  const loadingArea = loadingTree.children[0].children[2]
-  expect(loadingArea.props.style).toMatchObject({ height: 260, alignItems: "stretch", justifyContent: "center" })
+  expect(loadingTree.props.style).not.toHaveProperty("borderWidth")
+  expect(loadingTree.children[0].children[1].children[0].children[0].props.value).toBe("year")
+  const loadingArea = loadingTree.children[1]
+  expect(loadingArea.props.style).toMatchObject({ flex: 1, alignItems: "stretch", justifyContent: "center" })
   expect(loadingArea.children[0].props.style.justifyContent).toBe("center")
   expect(loadingArea.children[0].children[0]).toEqual({ type: "loading", props: { style: { width: 32, height: 32 } } })
   expect(preview.PreviewData).not.toContain("Loading history")
@@ -68,6 +76,7 @@ test("detail returns a loading preview before fetching, then renders history and
   expect(stock.fetchLogo).not.toHaveBeenCalled()
   const pending = preview.OnWoxViewEvent(ctx, { Type: "show" })
   expect(stock.fetchImpl).toHaveBeenCalledTimes(1)
+  expect(stock.fetchImpl.mock.calls[0][0]).toContain("range=1y&interval=1d")
   expect(stock.fetchLogo).toHaveBeenCalledTimes(1)
   finishHistory(response())
   finishLogo({ imageType: "base64", imageData: "data:image/png;base64,dGVzdA==" })
@@ -80,12 +89,47 @@ test("detail returns a loading preview before fetching, then renders history and
   expect(rendered.PreviewData).toContain('data:image/png;base64,dGVzdA==')
   stock.api.UpdateResult.mockClear()
   await preview.OnWoxViewEvent(ctx, { Handler: "period", Args: ["week"] })
-  expect(stock.fetchImpl.mock.calls[1][0]).toContain("range=5d&interval=30m")
-  expect(stock.api.UpdateResult.mock.calls[0][1].Preview.PreviewData).toContain('"type":"loading"')
-  expect(stock.api.UpdateResult.mock.calls[1][1].Preview.PreviewData).toContain('"value":"week"')
-  await details.Results[0].Actions[0].Action(ctx)
-  expect(stock.api.ChangeQuery.mock.calls[1][1]).toEqual({ QueryType: "input", QueryText: "stock 700" })
+  const tabChange = stock.api.ChangeQuery.mock.calls.at(-1)[1]
+  expect(tabChange).toMatchObject({ QueryText: change.QueryText, ContextData: { stockPeriod: "week", stockReturnQuery: "stock 700" } })
+  const query = { RawQuery: tabChange.QueryText, TriggerKeyword: "stock", Command: "detail", Search: "00700", ContextData: tabChange.ContextData }
+  const week = await stock.query(ctx, query)
+  expect(week.Refinements[0].DefaultValue).toEqual(["week"])
+  for (const [refinement, range] of [[undefined, "5d"], ["fiveYears", "5y"], ["intraday", "1d"], ["month", "1mo"], ["year", "1y"]]) {
+    const response = refinement ? await stock.query(ctx, { ...query, Refinements: { period: refinement } }) : week
+    const next = response.Results[0].Preview
+    const header = JSON.parse(next.PreviewData).root.children[0]
+    expect(header.children[1].children[0].children[0].props.value).toBe(refinement || "week")
+    await next.OnWoxViewEvent(ctx, { Type: "show" })
+    if (refinement === "year") {
+      expect(next.PreviewData).toContain('"type":"line-chart"')
+      expect(stock.fetchImpl).toHaveBeenCalledTimes(5)
+    } else {
+      expect(stock.fetchImpl.mock.calls.at(-1)[0]).toContain(`range=${range}&`)
+    }
+  }
+  await week.Results[0].Actions[0].Action(ctx)
+  expect(stock.api.ChangeQuery.mock.calls.at(-1)[1]).toEqual({ QueryType: "input", QueryText: "stock 700" })
 })
+
+test.each([["11", "12.00", "10.00"], ["8", "12.00", "8.00"], ["15", "15.00", "10.00"], ["0", "12.00", "0.00"]])(
+  "saved cost %s shares the history scale on direct detail queries", async (avgCost, high, low) => {
+    const stock = new StockPlugin({ fetchImpl: jest.fn().mockResolvedValue(response()), fetchLogo: jest.fn() })
+    stock.watchlist = [{ ...instrument, avgCost }]
+    stock.search = jest.fn().mockResolvedValue({ instruments: [instrument] })
+    stock.cachedQuote = () => ({ price: 12, currency: "HKD" })
+    stock.api = { UpdateResult: jest.fn() }
+    const detail = await stock.query(ctx, { TriggerKeyword: "stock", Command: "detail", Search: "00700", Refinements: { period: "fiveYears" } })
+    await detail.Results[0].Preview.OnWoxViewEvent(ctx, { Type: "show" })
+    const chart = JSON.parse(stock.api.UpdateResult.mock.calls.at(-1)[1].Preview.PreviewData).root.children[1]
+    const [plotArea, axis] = chart.children[0].children
+    const stack = plotArea.children[0]
+    expect(stack.type).toBe("stack")
+    expect(stack.children[1].children.find(node => node.type === "line-chart").props.values).toEqual([10, 11, 12])
+    expect(axis.children[0].children[0].props.text).toBe(high + " HKD")
+    expect(axis.children.at(-1).children[0].props.text).toBe(low + " HKD")
+    expect(chart.children[1].children[1].children[0].props.text).toBe("Cost HK$" + avgCost)
+  }
+)
 
 test("missing quote loads after show and failures leave an actionable chart error", async () => {
   const stock = { fetchImpl: jest.fn().mockRejectedValue(new Error("offline")), quotes: jest.fn().mockResolvedValue([{ name: "Tencent", price: 12, change: 1, changePercent: 2, currency: "HKD" }]), api: { UpdateResult: jest.fn().mockResolvedValue(true) } }
@@ -98,7 +142,7 @@ test("missing quote loads after show and failures leave an actionable chart erro
   expect(rendered).toContain("History unavailable")
   expect(rendered).toContain("12.00 HKD")
   expect(rendered).not.toContain('"type":"line-chart"')
-  await detail.Preview.OnWoxViewEvent(ctx, { Handler: "period", Args: ["month"] })
+  await detail.Preview.OnWoxViewEvent(ctx, { Handler: "period", Args: ["year"] })
   rendered = stock.api.UpdateResult.mock.calls.at(-1)[1].Preview.PreviewData
   expect(rendered).toContain("History unavailable")
 })
@@ -121,10 +165,15 @@ test("hiding prevents late updates and showing again retries interrupted loading
 
 test("switching periods ignores a late response from the previous period", async () => {
   let finish
-  const stock = { fetchImpl: jest.fn().mockImplementationOnce(() => new Promise(resolve => { finish = resolve })).mockResolvedValue(response()), api: { UpdateResult: jest.fn().mockResolvedValue(true) } }
-  const detail = createDetail(stock, instrument, null, "stock", "en_US")
-  const initial = detail.Preview.OnWoxViewEvent(ctx, { Type: "show" })
-  await detail.Preview.OnWoxViewEvent(ctx, { Handler: "period", Args: ["week"] })
+  const stock = { fetchImpl: jest.fn().mockImplementationOnce(() => new Promise(resolve => { finish = resolve })).mockResolvedValue(response()), api: { ChangeQuery: jest.fn(), UpdateResult: jest.fn().mockResolvedValue(true) } }
+  const query = "stock detail 00700"
+  const year = createDetail(stock, instrument, null, "stock", "en_US", query)
+  const initial = year.Preview.OnWoxViewEvent(ctx, { Type: "show" })
+  await year.Preview.OnWoxViewEvent(ctx, { Handler: "period", Args: ["week"] })
+  const week = createDetail(stock, instrument, null, "stock", "en_US", query, "week")
+  await week.Preview.OnWoxViewEvent(ctx, { Type: "show" })
+  expect(year.Id).not.toBe(week.Id)
+  await year.Preview.OnWoxViewEvent(ctx, { Type: "hide" })
   stock.api.UpdateResult.mockClear()
   finish(response())
   await initial
@@ -135,18 +184,33 @@ test("detail shows a company logo and time ticks, and caches the logo", async ()
   const stock = { fetchImpl: jest.fn().mockResolvedValue(response()), fetchLogo: jest.fn().mockResolvedValue({ imageType: "base64", imageData: "data:image/png;base64,dGVzdA==" }), logoCache: new Map(), api: { UpdateResult: jest.fn().mockResolvedValue(true) } }
   const first = createDetail(stock, instrument, null, "stock", "en_US")
   await first.Preview.OnWoxViewEvent(ctx, { Type: "show" })
-  const root = JSON.parse(stock.api.UpdateResult.mock.calls.at(-1)[1].Preview.PreviewData).root.children[0]
-  expect(root.children).toHaveLength(3)
-  expect(root.children[0].children[0].props.source.imageType).toBe("base64")
-  const chart = root.children[2].children.find(node => node.type === "line-chart")
-  expect(chart.props.pointLabels).toEqual(["08:00", "08:00", "08:00"])
-  expect(root.children[1].props.style).toMatchObject({ width: 220, alignSelf: "start", borderColor: "$border", borderWidth: 1 })
-  expect(root.children[1].children[0].props.items.map(item => item.label)).toEqual(["1D", "1W", "1M", "1Y"])
-  expect(chart.props.chart).toMatchObject({ showGrid: true, showXAxis: true, yAxis: "right", fill: true, tooltipPosition: "floating" })
-  expect(root.children[2].children).toHaveLength(2)
-  const second = createDetail(stock, instrument, null, "stock", "en_US")
+  const root = JSON.parse(stock.api.UpdateResult.mock.calls.at(-1)[1].Preview.PreviewData).root
+  expect(root.children).toHaveLength(2)
+  expect(root.children[0].children[0].children[0].props.source.imageType).toBe("base64")
+  const [chartRow, axis] = root.children[1].children
+  const [plotArea, prices] = chartRow.children
+  const [chart] = plotArea.children
+  expect(root.children[1].props.style.flex).toBe(1)
+  expect(chart.props.style.flex).toBe(1)
+  expect(chart.props.pointLabels).toEqual(["01/01/1970", "01/01/1970", "01/01/1970"])
+  expect(root.children[0].children[1].children[0].props.style).toMatchObject({ borderColor: "$border", borderWidth: 1 })
+  expect(root.children[0].children[1].children[0].children[0].props.items.map(item => item.label)).toEqual(["1D", "1W", "1M", "1Y", "5Y"])
+  expect(chart.props.chart).toMatchObject({ showGrid: true, showXAxis: false, yAxis: "none", fill: true, tooltipPosition: "floating" })
+  expect(prices.children).toHaveLength(chart.props.chart.gridLines)
+  expect(prices.children[0].children[0].props.text).toBe("12.00")
+  expect(prices.children.at(-1).children[0].props.text).toBe("10.00")
+  expect(prices.children.every(tick => tick.props.style.justifyContent === "end")).toBe(true)
+  expect(chart.type).toBe("line-chart")
+  expect(chart.props.label).toBe("Price")
+  expect(axis.children.map(cell => cell.children[0].props.text)).toEqual(chart.props.pointLabels)
+  for (const cell of axis.children) {
+    expect(cell.props.style).toMatchObject({ flex: 1, overflow: "hidden" })
+  }
+  const second = createDetail(stock, instrument, null, "stock", "en_US", "stock detail 00700", "intraday")
   expect(second.Preview.PreviewData).toContain("data:image/png;base64,dGVzdA==")
   await second.Preview.OnWoxViewEvent(ctx, { Type: "show" })
+  const intraday = JSON.parse(stock.api.UpdateResult.mock.calls.at(-1)[1].Preview.PreviewData).root
+  expect(intraday.children[1].children[0].children[0].children[0].props.pointLabels).toEqual(["08:00", "08:00", "08:00"])
   expect(stock.fetchLogo).toHaveBeenCalledTimes(1)
   expect(stock.api.UpdateResult.mock.calls.at(-1)[1].Preview.PreviewData).toContain("data:image/png;base64,dGVzdA==")
 })

@@ -1,10 +1,11 @@
 const { PROVIDERS } = require("./providers")
 
 const PERIODS = {
-  intraday: { range: "1d", interval: "5m" },
-  week: { range: "5d", interval: "30m" },
-  month: { range: "1mo", interval: "1d" },
-  year: { range: "1y", interval: "1d" }
+  intraday: { label: "1D", range: "1d", interval: "5m" },
+  week: { label: "1W", range: "5d", interval: "30m" },
+  month: { label: "1M", range: "1mo", interval: "1d" },
+  year: { label: "1Y", range: "1y", interval: "1d" },
+  fiveYears: { label: "5Y", range: "5y", interval: "1wk" }
 }
 
 async function getHistory(instrument, period, fetchImpl) {

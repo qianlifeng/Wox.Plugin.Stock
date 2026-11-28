@@ -71,7 +71,7 @@ async function registerTools(plugin, ctx) {
         required: ["instruments"]
       },
       Annotations: { ReadOnly: true, Destructive: false, Idempotent: true, RequiresUI: false },
-      Handler: async () => ({ Output: { instruments: plugin.watchlist } })
+      Handler: async () => ({ Output: { instruments: plugin.watchlist.map(normalizeInstrument) } })
     },
     {
       Name: "add_watchlist",

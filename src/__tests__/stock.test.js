@@ -1,5 +1,6 @@
+const { positionBadges } = require("../presentation")
 const { StockPlugin } = require("../stock")
-const { normalizeWatchlist, addWatchItem } = require("../instruments")
+const { normalizeWatchlist, addWatchItem, removeWatchItem } = require("../instruments")
 const { quotesWithFallback, TtlCache } = require("../providers")
 
 const ctx = {}
@@ -9,6 +10,88 @@ test("watchlist normalizes codes and avoids duplicates", () => {
   const list = normalizeWatchlist(JSON.stringify([{ market: "hk", code: "700", name: "Tencent" }]))
   expect(list[0].code).toBe("00700")
   expect(addWatchItem(list, instrument).reason).toBe("exists")
+})
+
+test("watchlist edits retain decimal position fields through settings reloads and membership changes", () => {
+  const other = { market: "us", code: "AAPL", name: "Apple" }
+  const saved = normalizeWatchlist(JSON.stringify([{ ...instrument, avgCost: 0, shares: "0.25" }]))
+  const added = addWatchItem(saved, other).list
+  const restored = normalizeWatchlist(JSON.stringify(removeWatchItem(added, other).list))
+  expect(restored).toEqual([{ ...instrument, avgCost: "0", shares: "0.25" }])
+})
+
+test("edit and clear a watched position, update profit on refresh, and restore the quote subtitle", async () => {
+  const stock = new StockPlugin()
+  stock.api = { SaveSetting: jest.fn(), UpdateResult: jest.fn(), Notify: jest.fn() }
+  stock.watchlist = [instrument]
+  const query = async () => (await stock.query(ctx, { Search: "" })).Results[0]
+  const formOf = row => row.Actions.find(action => action.Type === "form")
+  const edit = formOf(await query())
+  expect(edit.Form.map(field => field.Value.Key)).toEqual(["avgCost", "shares"])
+  await edit.OnSubmit(ctx, { Values: { avgCost: "80", shares: "2.5" } })
+  const saved = JSON.parse(stock.api.SaveSetting.mock.calls[0][2])
+  expect(normalizeWatchlist(saved)[0]).toMatchObject({ avgCost: "80", shares: "2.5" })
+  const latest = () => stock.api.UpdateResult.mock.calls.at(-1)[1]
+  expect(latest().Tails.map(tail => tail.Tooltip)).toEqual(["2.5@HK$80"])
+  expect(formOf(latest()).Id).toBe(edit.Id)
+  for (const [price, pnl, fill] of [[100, "+HK$50.00 (+25.00%)", "#027A48"], [76, "-HK$10.00 (-5.00%)", "#B42318"], [80, "HK$0.00 (0.00%)", stock.tailColor]]) {
+    stock.watchlistQuotes.set(instrument.quoteId, { providerId: "tencent", price, currency: "HKD" })
+    await stock.publishVisibleQuotes()
+    expect(latest().Tails[0].Tooltip).toBe("2.5@HK$80")
+    expect(latest().Tails[1].Tooltip).toBe(pnl)
+    expect(latest().Tails[1].Image.ImageData).toContain(`fill="${fill}"`)
+  }
+  expect(formOf(latest()).Form.map(field => field.Value.DefaultValue)).toEqual(["80", "2.5"])
+  await edit.OnSubmit(ctx, { Values: { avgCost: "text", shares: "-1" } })
+  expect(stock.api.SaveSetting).toHaveBeenCalledTimes(1)
+  await edit.OnSubmit(ctx, { Values: { avgCost: "0", shares: ".25" } })
+  expect(latest().Tails.slice(0, 2).map(tail => tail.Tooltip)).toEqual([".25@HK$0", "+HK$20.00"])
+  await edit.OnSubmit(ctx, { Values: { avgCost: "", shares: "" } })
+  expect(latest().SubTitle).toBe("00700 · Hong Kong · Tencent")
+  expect(latest().Tails.map(tail => tail.Tooltip)).toEqual(["80.00"])
+  expect(stock.watchlist).toHaveLength(1)
+})
+
+test("positions use compact currency notation and group large profits", () => {
+  expect(positionBadges({ market: "us", shares: "613", avgCost: "197.24" }, { price: 400 }).map(badge => badge.text)).toEqual(["613@$197.24", "+$124,291.88 (+102.80%)"])
+  expect(positionBadges({ market: "a", avgCost: "8.15" }, null).map(badge => badge.text)).toEqual(["—@¥8.15", ""])
+  expect(positionBadges({ market: "us", shares: "12" }, { price: 6 }).map(badge => badge.text)).toEqual(["12@—", ""])
+})
+
+test("watchlist sorts by numeric position P/L or return with unheld stocks last in both directions", async () => {
+  const stock = new StockPlugin()
+  const data = [
+    ["UNHELD", "", "", 200], ["LOSS", "2", "100", 80], ["OFFLINE", "1", "50", null],
+    ["VOLUME", "100", "100", 110], ["FLAT", "1", "100", 100], ["RATE", "1", "20", 40],
+    ["FREE", "2", "0", 10], ["SOLD", "0", "10", 15]
+  ]
+  stock.watchlist = data.map(([code, shares, avgCost]) => ({ market: "us", code, name: code, quoteId: code, shares, avgCost }))
+  for (const [code, , , price] of data) {
+    if (price !== null) stock.watchlistQuotes.set(code, { providerId: "yahoo", price })
+  }
+  const expected = {
+    profit_desc: ["VOLUME", "RATE", "FREE", "FLAT", "LOSS", "OFFLINE"],
+    profit_asc: ["LOSS", "FLAT", "RATE", "FREE", "VOLUME", "OFFLINE"],
+    return_desc: ["RATE", "VOLUME", "FLAT", "LOSS", "OFFLINE", "FREE"],
+    return_asc: ["LOSS", "FLAT", "VOLUME", "RATE", "OFFLINE", "FREE"]
+  }
+  for (const [sort, titles] of Object.entries(expected)) {
+    const { Results, Refinements } = await stock.query(ctx, { Search: "", Refinements: { sort } })
+    expect(Results.map(row => row.Title)).toEqual([...titles, "UNHELD", "SOLD"])
+    expect(Refinements[0]).toMatchObject({ Id: "sort", Type: "singleSelect" })
+    expect(Refinements[0].Options.map(option => option.Value)).toContain(sort)
+  }
+  stock.api = { RefreshQuery: jest.fn(), UpdateResult: jest.fn() }
+  await stock.publishVisibleQuotes()
+  expect(stock.api.RefreshQuery).not.toHaveBeenCalled()
+  stock.watchlistQuotes.set("OFFLINE", { providerId: "yahoo", price: 5 })
+  await stock.publishVisibleQuotes()
+  expect(stock.api.RefreshQuery).toHaveBeenCalledTimes(1)
+  stock.search = jest.fn().mockResolvedValue({ instruments: stock.watchlist })
+  stock.quotes = jest.fn().mockResolvedValue(stock.watchlist.map(item => stock.cachedWatchlistQuote(item)))
+  const search = await stock.query(ctx, { Search: "test", Refinements: { sort: "return_asc" } })
+  expect(search.Results.map(row => row.Title)).toEqual(data.map(([code]) => code))
+  expect(search.Refinements[0].Options.map(option => option.Value)).toEqual(["default", "desc", "asc"])
 })
 
 test("quotes fall back and cache by provider and symbol", async () => {
@@ -77,6 +160,31 @@ test("quote badge widths follow the longest value in each result column", async 
   expect(updates).toHaveLength(2)
   expect(updates[0].Tails[0].ImageWidth).toBeGreaterThan(widths[0])
   expect(updates[1].Tails[0].ImageWidth).toBe(updates[0].Tails[0].ImageWidth)
+})
+
+test("only held stocks get the leading badges and every visible column keeps its width", async () => {
+  const stock = new StockPlugin()
+  const instruments = ["TSLA", "AMD", "AAPL"].map(code => ({ market: "us", code, name: code }))
+  stock.watchlist = [{ ...instruments[0], shares: "613", avgCost: "197.24" }, { ...instruments[1], shares: "2", avgCost: "100" }, instruments[2]]
+  const quotes = instruments.map(() => ({ providerId: "yahoo", price: 400, change: 2, changePercent: 1 }))
+  quotes[2].extended = { session: "post", change: 1, changePercent: 0.5 }
+  stock.search = jest.fn().mockResolvedValue({ instruments })
+  stock.quotes = jest.fn().mockResolvedValue(quotes)
+  stock.api = { UpdateResult: jest.fn() }
+  const { Results: rows } = await stock.query(ctx, { Search: "test" })
+  const widths = row => row.Tails.map(tail => tail.ImageWidth)
+  expect(rows[0].Tails.map(tail => tail.Tooltip)).toEqual(["613@$197.24", "+$124,291.88 (+102.80%)", "400.00", "+1.00%", ""])
+  expect(rows[0].SubTitle).not.toContain("@")
+  expect(widths(rows[1])).toEqual(widths(rows[0]))
+  expect(widths(rows[2])).toEqual(widths(rows[0]).slice(2))
+  expect(rows[2].Tails.map(tail => tail.Tooltip)).toEqual(["400.00", "+1.00%", "Post +0.50%"])
+  stock.watchlist[1].shares = "123456789"
+  await stock.publishVisibleQuotes()
+  const updates = stock.api.UpdateResult.mock.calls.map(call => call[1])
+  expect(widths(updates[1])).toEqual(widths(updates[0]))
+  expect(widths(updates[0])[0]).toBeGreaterThan(widths(rows[0])[0])
+  expect(widths(updates[0])[1]).toBeGreaterThan(widths(rows[0])[1])
+  expect(widths(updates[2])).toEqual(widths(updates[0]).slice(2))
 })
 
 test("unused badge columns take no space and labels remain unscaled", async () => {

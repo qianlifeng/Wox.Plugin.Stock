@@ -42,6 +42,13 @@ function normalizeInstrument(raw) {
   }
 }
 
+// Wox table cells and form values are strings. A blank is distinct from a zero cost.
+function positionValue(raw) {
+  const value = String(raw ?? "").trim()
+  if (!value) return ""
+  return /^(?:\d+(?:\.\d*)?|\.\d+)$/.test(value) && Number.isFinite(Number(value)) ? value : null
+}
+
 function normalizeWatchlist(raw) {
   let rows = raw
   if (typeof raw === "string") {
@@ -60,6 +67,10 @@ function normalizeWatchlist(raw) {
     const key = instrumentKey(item)
     if (seen.has(key)) continue
     seen.add(key)
+    for (const key of ["avgCost", "shares"]) {
+      const value = positionValue(row[key])
+      if (value) item[key] = value
+    }
     items.push(item)
     if (items.length >= MAX_WATCHLIST) break
   }
@@ -173,4 +184,4 @@ function selectSearchHits(rows, query, markets, limit = MAX_SEARCH_RESULTS) {
 }
 
 
-module.exports = { MARKETS, MAX_SEARCH_RESULTS, finiteNumber, asArray, instrumentKey, sameInstrument, normalizeInstrument, normalizeWatchlist, addWatchItem, removeWatchItem, inferInstrument, selectSearchHits }
+module.exports = { MARKETS, MAX_SEARCH_RESULTS, finiteNumber, asArray, instrumentKey, sameInstrument, normalizeInstrument, positionValue, normalizeWatchlist, addWatchItem, removeWatchItem, inferInstrument, selectSearchHits }

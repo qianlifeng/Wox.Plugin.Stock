@@ -520,4 +520,4 @@ async function searchWithFallback(text, markets, options) {
 }
 
 
-module.exports = { QUOTE_TTL_MS, MARKET_PROVIDER_ORDER, SEARCH_PROVIDER_ORDER, PROVIDERS, TtlCache, quoteCacheKey, httpGet, mapPool, quotesWithFallback, searchWithFallback, extendedSession, parseExchangeTime, parseEastMoneyQuotes, parseTencentQuotes, parseYahooChart, yahooSearchHit }
+module.exports = { QUOTE_TTL_MS, MARKET_PROVIDER_ORDER, SEARCH_PROVIDER_ORDER, PROVIDERS, TtlCache, quoteCacheKey, currencyForMarket, httpGet, mapPool, quotesWithFallback, searchWithFallback, extendedSession, parseExchangeTime, parseEastMoneyQuotes, parseTencentQuotes, parseYahooChart, yahooSearchHit }

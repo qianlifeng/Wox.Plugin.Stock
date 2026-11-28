@@ -1,10 +1,10 @@
 const { randomUUID } = require("crypto")
 const { I18n: I18N } = require("../plugin.json")
-const { MARKETS, instrumentKey, sameInstrument, normalizeInstrument, normalizeWatchlist, addWatchItem, removeWatchItem } = require("./instruments")
-const { QUOTE_TTL_MS, MARKET_PROVIDER_ORDER, SEARCH_PROVIDER_ORDER, PROVIDERS, TtlCache, quoteCacheKey, httpGet, mapPool, quotesWithFallback, searchWithFallback, extendedSession } = require("./providers")
-const { ACTION_COPY_ICON, ACTION_OPEN_ICON, ACTION_ADD_ICON, ACTION_DELETE_ICON, SORT_DEFAULT, SORT_CHANGE_DESC, SORT_CHANGE_ASC, primaryHotkey, selectedSort, orderQuoteRows, queryText, formatRelativeTime, badgeSVG, quoteBadgeTexts, quoteBadgeWidths, formatFixed, logoIcon, quoteIcon, openExternal, contextData } = require("./presentation")
+const { MARKETS, instrumentKey, sameInstrument, normalizeInstrument, positionValue, normalizeWatchlist, addWatchItem, removeWatchItem } = require("./instruments")
+const { QUOTE_TTL_MS, MARKET_PROVIDER_ORDER, SEARCH_PROVIDER_ORDER, PROVIDERS, TtlCache, quoteCacheKey, currencyForMarket, httpGet, mapPool, quotesWithFallback, searchWithFallback, extendedSession } = require("./providers")
+const { ACTION_COPY_ICON, ACTION_OPEN_ICON, ACTION_ADD_ICON, ACTION_DELETE_ICON, SORT_DEFAULT, SORT_CHANGE_DESC, SORT_CHANGE_ASC, POSITION_SORTS, primaryHotkey, selectedSort, orderQuoteRows, queryText, formatRelativeTime, badgeSVG, quoteBadges, quoteBadgeWidths, formatFixed, logoIcon, quoteIcon, openExternal, contextData } = require("./presentation")
 const { registerTools } = require("./tools")
-const { createDetail } = require("./detail")
+const { createDetail, periodRefinement, validPeriod } = require("./detail")
 const { fetchLogo, readLogo } = require("./logo")
 
 const SETTING_WATCHLIST = "watchlist"
@@ -30,6 +30,7 @@ class StockPlugin {
     this.hostCtx = null
     this.queryCtx = null
     this.visibleResults = []
+    this.visibleSort = SORT_DEFAULT
     this.queryRaw = ""
     this.tailColor = "#E5E7EB"
     this.init = this.init.bind(this)
@@ -83,7 +84,7 @@ class StockPlugin {
 
   async labels(ctx) {
     const keys = [
-      "sort", "sort_default", "sort_desc", "sort_asc", "market_a", "market_hk", "market_us",
+      "sort", "sort_default", "sort_desc", "sort_asc", ...Object.keys(POSITION_SORTS).map(value => `sort_${value}`), "market_a", "market_hk", "market_us",
       "empty_watchlist_title", "empty_watchlist_sub", "empty_title", "empty_sub",
       "error_title", "quote_unavailable",
       "source_eastmoney", "source_tencent", "source_yahoo",
@@ -278,10 +279,29 @@ class StockPlugin {
     await this.renderVisibleResults(this.queryCtx || this.hostCtx, labels)
   }
 
+  resultBadgeWidths(rows, labels) {
+    return quoteBadgeWidths(rows.map(({ instrument, quote }) => {
+      const holding = this.watchlist.find(item => sameInstrument(item, instrument))
+      return quoteBadges(holding, quote, labels)
+    }))
+  }
+
   async renderVisibleResults(ctx, labels) {
-    const widths = quoteBadgeWidths(this.visibleResults.map(row => row.quote), labels)
+    if (this.visibleResults.length && Object.hasOwn(POSITION_SORTS, this.visibleSort) && this.api?.RefreshQuery) {
+      const quotes = this.watchlist.map(item => this.cachedWatchlistQuote(item))
+      const ordered = orderQuoteRows(this.watchlist, quotes, this.visibleSort)
+      if (ordered.length !== this.visibleResults.length || ordered.some((row, i) => !sameInstrument(row.instrument, this.visibleResults[i].instrument))) {
+        // UpdateResult can replace the badges, but cannot move a row.
+        await this.api.RefreshQuery(ctx, { PreserveSelectedIndex: true })
+        return
+      }
+    }
+    const widths = this.resultBadgeWidths(this.visibleResults, labels)
     for (const row of this.visibleResults) {
       const updated = this.quoteResult(row.instrument, row.quote, labels, row.result.Score, this.queryRaw, widths)
+      // A position form can stay open across a quote refresh. Keep its submit callback addressable.
+      const previousIds = new Map(row.result.Actions.map(action => [action.Name, action.Id]))
+      for (const action of updated.Actions) action.Id = previousIds.get(action.Name) || action.Id
       updated.Id = row.result.Id
       row.result = updated
       await this.pushVisibleResult(ctx, updated)
@@ -302,7 +322,8 @@ class StockPlugin {
 
   async query(ctx, query) {
     this.queryCtx = ctx
-    this.queryRaw = query.RawQuery || `${query.TriggerKeyword || "stock"}${query.Search ? ` ${query.Search}` : ""}`
+    const rawQuery = query.RawQuery || [query.TriggerKeyword || "stock", query.Command, query.Search].filter(Boolean).join(" ")
+    this.queryRaw = rawQuery
     const labels = await this.labels(ctx)
     if (this.api && typeof this.api.GetThemeColors === "function") {
       try {
@@ -310,9 +331,9 @@ class StockPlugin {
         if (/^#[0-9a-f]{6}$/i.test(colors.Text)) this.tailColor = colors.Text
       } catch { /* Keep the last known theme color. */ }
     }
-    const sort = selectedSort(query)
     const text = queryText(query)
-    const refinement = this.sortRefinement(labels)
+    const sort = selectedSort(query, !text)
+    const refinement = this.sortRefinement(labels, !text)
     const detailText = query.Command === "detail" ? text : (text.match(/^detail(?:\s+|$)(.*)$/i) || [])[1]
     try {
       if (detailText !== undefined) {
@@ -322,17 +343,17 @@ class StockPlugin {
         }
         const detailData = query.ContextData || {}
         let instrument = null
-        if (detailData.stockDetail && detailData.stockQuery === this.queryRaw) {
+        if (detailData.stockDetail && detailData.stockQuery === rawQuery) {
           try {
             const candidate = normalizeInstrument(JSON.parse(detailData.stockDetail))
-            if (candidate && candidate.code.toUpperCase() === detailText.toUpperCase()) instrument = candidate
+            if (candidate && (validPeriod(detailData.stockPeriod) || candidate.code.toUpperCase() === detailText.toUpperCase())) instrument = candidate
           } catch { /* Resolve the public command normally. */ }
         }
         if (!instrument) instrument = (await this.search(detailText, MARKETS)).instruments[0]
         if (!instrument) return { Results: [this.emptyResult(labels)] }
         const quote = this.cachedWatchlistQuote(instrument) || this.cachedQuote(instrument)
         const trigger = query.TriggerKeyword || "stock"
-        const returnQuery = detailData.stockQuery === this.queryRaw && detailData.stockReturnQuery !== undefined
+        const returnQuery = detailData.stockQuery === rawQuery && detailData.stockReturnQuery !== undefined
           ? detailData.stockReturnQuery
           : `${trigger} ${detailText}`
         const language = await this.translate(ctx, "detail_language")
@@ -341,8 +362,11 @@ class StockPlugin {
           const logo = await readLogo(this.cacheFolder, instrument)
           if (logo) this.logoCache.set(logoKey, logo)
         }
-        const result = createDetail(this, instrument, quote, returnQuery, language)
-        return { Results: [result], Layout: { ResultPreviewWidthRatio: 0 } }
+        const range = periodRefinement(detailData.stockQuery === rawQuery ? detailData.stockPeriod : undefined)
+        const selected = query.Refinements?.period
+        const period = validPeriod(selected) ? selected : range.DefaultValue[0]
+        const result = createDetail(this, instrument, quote, returnQuery, language, rawQuery, period)
+        return { Results: [result], Refinements: [range], Layout: { ResultPreviewWidthRatio: 0 } }
       }
       const instruments = text
         ? (await this.search(text, MARKETS)).instruments
@@ -358,8 +382,9 @@ class StockPlugin {
         ? await this.quotes(instruments)
         : instruments.map((item) => this.cachedWatchlistQuote(item))
       const ordered = orderQuoteRows(instruments, quotes, sort)
-      const widths = quoteBadgeWidths(quotes, labels)
+      const widths = this.resultBadgeWidths(ordered, labels)
       const results = ordered.map((row, index) => this.quoteResult(row.instrument, row.quote, labels, 1000 - index, this.queryRaw, widths))
+      this.visibleSort = sort
       this.rememberVisibleResults(ordered.map((row, index) => ({
         instrument: row.instrument,
         quote: row.quote,
@@ -380,23 +405,24 @@ class StockPlugin {
           Score: 1,
           Actions: []
         }],
-        Refinements: [refinement]
+        Refinements: detailText === undefined ? [refinement] : []
       }
     }
   }
 
-  sortRefinement(labels) {
+  sortRefinement(labels, watchlist) {
     return {
       Id: "sort",
       Title: labels.sort,
-      Type: "sort",
+      Type: "singleSelect",
       Hotkey: primaryHotkey("s"),
       DefaultValue: [SORT_DEFAULT],
       Persist: false,
       Options: [
         { Value: SORT_DEFAULT, Title: labels.sort_default },
         { Value: SORT_CHANGE_DESC, Title: labels.sort_desc },
-        { Value: SORT_CHANGE_ASC, Title: labels.sort_asc }
+        { Value: SORT_CHANGE_ASC, Title: labels.sort_asc },
+        ...(watchlist ? Object.keys(POSITION_SORTS).map(Value => ({ Value, Title: labels[`sort_${Value}`] })) : [])
       ]
     }
   }
@@ -421,10 +447,10 @@ class StockPlugin {
     }
   }
 
-  quoteResult(instrument, quote, labels, score, rawQuery = `stock ${instrument.code}`, widths = quoteBadgeWidths([quote], labels)) {
+  quoteResult(instrument, quote, labels, score, rawQuery = `stock ${instrument.code}`, widths) {
     const context = contextData(instrument)
     const key = instrumentKey(instrument).replace(/[^\w.-]+/g, "-")
-    const watched = this.watchlist.some((row) => sameInstrument(row, instrument))
+    const watched = this.watchlist.find((row) => sameInstrument(row, instrument))
     const market = labels[`market_${instrument.market}`] || instrument.market
     const source = quote ? (labels[PROVIDERS[quote.providerId].labelKey] || quote.providerId) : ""
     const actions = [{
@@ -435,14 +461,16 @@ class StockPlugin {
         const detailQuery = `${trigger} detail ${instrument.code}`
         await this.api.ChangeQuery(ctx, {
           QueryType: "input", QueryText: detailQuery,
-          ContextData: { stockDetail: JSON.stringify(instrument), stockQuery: detailQuery, stockReturnQuery: rawQuery }
+          ContextData: { stockDetail: JSON.stringify(context), stockQuery: detailQuery, stockReturnQuery: rawQuery }
         })
       }
-    },
-      watched
-        ? this.removeAction({ id: `watch-${key}`, instrument, context })
-        : this.addAction({ id: `watch-${key}`, instrument, context })
-    ]
+    }]
+    if (watched) {
+      actions.push(this.positionAction(watched, quote?.currency || currencyForMarket(watched.market)))
+      actions.push(this.removeAction({ id: `watch-${key}`, instrument, context }))
+    } else {
+      actions.push(this.addAction({ id: `watch-${key}`, instrument, context }))
+    }
     if (quote) {
       actions.push(this.copyAction({
         id: `copy-price-${key}`,
@@ -463,16 +491,17 @@ class StockPlugin {
       actions.push(this.openAction({ id: `open-${key}`, url: pageUrl, context }))
     }
     const updated = quote ? formatRelativeTime(quote.time, this.now(), labels) : ""
+    const badges = quoteBadges(watched, quote, labels)
+    const columnWidths = widths || quoteBadgeWidths([badges])
     const tails = []
-    if (quote) {
-      const addBadge = (text, change, width, session) => {
-        const badge = badgeSVG(text, change, width, this.tailColor, session)
+    const firstVisible = badges.findIndex(badge => badge.text)
+    if (firstVisible >= 0) {
+      badges.forEach(({ text, change, session }, index) => {
+        // Skip leading empty columns, but reserve gaps between visible badges for alignment.
+        if (index < firstVisible || !columnWidths[index]) return
+        const badge = badgeSVG(text, change, columnWidths[index], this.tailColor, text ? session : undefined)
         tails.push({ Type: "image", Image: { ImageType: "svg", ImageData: badge.markup }, ImageWidth: badge.width, ImageHeight: badge.height, Tooltip: text })
-      }
-      const texts = quoteBadgeTexts(quote, labels)
-      if (widths[0]) addBadge(texts[0], 0, widths[0])
-      if (widths[1]) addBadge(texts[1], quote.change, widths[1])
-      if (widths[2]) addBadge(texts[2], quote.extended?.change || 0, widths[2], texts[2] ? quote.extended.session : undefined)
+      })
     }
     return {
       Id: `stock-${key}`,
@@ -520,6 +549,29 @@ class StockPlugin {
           await this.log(ctx, "Error", `open failed: ${err && err.message ? err.message : err}`)
           await this.notify(ctx, "notify_open_failed")
         }
+      }
+    }
+  }
+
+  positionAction(instrument, currency) {
+    return {
+      Id: randomUUID(), Type: "form", Name: "i18n:action_position", PreventHideAfterAction: true,
+      ContextData: contextData(instrument),
+      Form: [
+        { Type: "textbox", Value: { Key: "avgCost", Label: "i18n:column_avg_cost", Suffix: currency, DefaultValue: instrument.avgCost || "", MaxLines: 1 } },
+        { Type: "textbox", Value: { Key: "shares", Label: "i18n:column_shares", DefaultValue: instrument.shares || "", MaxLines: 1 } }
+      ],
+      OnSubmit: async (ctx, form) => {
+        const avgCost = positionValue(form.Values.avgCost)
+        const shares = positionValue(form.Values.shares)
+        if (avgCost === null || shares === null) {
+          await this.notify(ctx, "notify_invalid_position")
+          return
+        }
+        const current = this.watchlist.find(row => sameInstrument(row, instrument))
+        if (!current) return
+        const next = this.watchlist.map(row => row === current ? { ...row, avgCost, shares } : row)
+        if (await this.persistWatchlist(ctx, next)) await this.updateVisibleResult(ctx, current)
       }
     }
   }

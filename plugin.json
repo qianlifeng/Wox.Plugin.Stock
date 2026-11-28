@@ -7,7 +7,7 @@
   "Name": "i18n:plugin_name",
   "Description": "i18n:plugin_description",
   "Author": "qianlifeng",
-  "Version": "1.1.5",
+  "Version": "1.2.0",
   "MinWoxVersion": "2.5.0",
   "Runtime": "nodejs",
   "Website": "https://github.com/qianlifeng/Wox.Plugin.Stock",
@@ -91,6 +91,18 @@
             ]
           },
           {
+            "Key": "avgCost",
+            "Label": "i18n:column_avg_cost",
+            "Type": "text",
+            "Width": 100
+          },
+          {
+            "Key": "shares",
+            "Label": "i18n:column_shares",
+            "Type": "text",
+            "Width": 100
+          },
+          {
             "Key": "quoteId",
             "Label": "i18n:column_quote_id",
             "Tooltip": "i18n:column_quote_id_tip",
@@ -108,7 +120,7 @@
       "plugin_name": "Stock",
       "plugin_description": "Look up A-share, Hong Kong, and US quotes. Each market can use a different source.",
       "setting_watchlist": "Watchlist",
-      "setting_watchlist_tip": "Quotes refresh about once a minute. Each market has its own source order and tries the next source when one fails.\n\nAdd a row here, or use Add to watchlist on a search result:\n1. Code: 600519, 00700, or AAPL\n2. Market: A-share, Hong Kong, or US\n3. Name is optional. Quote ID is filled in when the source provides one.",
+      "setting_watchlist_tip": "Quotes refresh about once a minute. Each market has its own source order and tries the next source when one fails.\n\nAdd a row here, or use Add to watchlist on a search result:\n1. Code: 600519, 00700, or AAPL\n2. Market: A-share, Hong Kong, or US\n3. Name is optional. Quote ID is filled in when the source provides one.\nAverage cost per share and shares held are optional. You can also change these in Edit position on a watchlist result.",
       "column_name": "Name",
       "column_code": "Code",
       "column_market": "Market",
@@ -118,6 +130,10 @@
       "sort_default": "Default",
       "sort_desc": "Gainers",
       "sort_asc": "Losers",
+      "sort_profit_desc": "Unrealized P/L (highest first)",
+      "sort_profit_asc": "Unrealized P/L (lowest first)",
+      "sort_return_desc": "Return % (highest first)",
+      "sort_return_asc": "Return % (lowest first)",
       "market_a": "A-share",
       "market_hk": "Hong Kong",
       "market_us": "US",
@@ -159,16 +175,21 @@
       "tool_remove": "Remove a stock from the watchlist",
       "action_detail": "View quote details",
       "detail_language": "en_US",
+      "chart_period": "Chart period",
       "action_back": "Back to results",
       "command_detail": "Show a stock chart by name or code",
       "detail_prompt_title": "Enter a stock name or code",
-      "detail_prompt_sub": "For example: stock detail Apple or stock detail AAPL"
+      "detail_prompt_sub": "For example: stock detail Apple or stock detail AAPL",
+      "column_avg_cost": "Average cost per share",
+      "column_shares": "Shares held",
+      "action_position": "Edit position",
+      "notify_invalid_position": "Enter nonnegative numbers, or leave the fields blank to clear the position."
     },
     "zh_CN": {
       "plugin_name": "股票",
       "plugin_description": "查询 A 股、港股和美股报价。每个市场可以换自己的数据源。",
       "setting_watchlist": "自选股",
-      "setting_watchlist_tip": "报价大约每分钟刷新一次。每个市场有自己的数据源顺序，某个源失败时会尝试下一个。\n\n可以在这里添加，也可以在搜索结果里加入自选：\n1. 代码：600519、00700 或 AAPL\n2. 市场：A股、港股或美股\n3. 名称可以不填。行情 ID 能自动补上时会写上。",
+      "setting_watchlist_tip": "报价大约每分钟刷新一次。每个市场有自己的数据源顺序，某个源失败时会尝试下一个。\n\n可以在这里添加，也可以在搜索结果里加入自选：\n1. 代码：600519、00700 或 AAPL\n2. 市场：A股、港股或美股\n3. 名称可以不填。行情 ID 能自动补上时会写上。\n每股平均成本和持股数量可留空，也可以在自选股的操作菜单中选择「编辑持仓」。",
       "column_name": "名称",
       "column_code": "代码",
       "column_market": "市场",
@@ -178,6 +199,10 @@
       "sort_default": "默认",
       "sort_desc": "涨幅",
       "sort_asc": "跌幅",
+      "sort_profit_desc": "持仓盈亏金额（从高到低）",
+      "sort_profit_asc": "持仓盈亏金额（从低到高）",
+      "sort_return_desc": "持仓收益率（从高到低）",
+      "sort_return_asc": "持仓收益率（从低到高）",
       "market_a": "A股",
       "market_hk": "港股",
       "market_us": "美股",
@@ -219,10 +244,15 @@
       "tool_remove": "把股票移出自选",
       "action_detail": "查看行情详情",
       "detail_language": "zh_CN",
+      "chart_period": "走势周期",
       "action_back": "返回结果列表",
       "command_detail": "按名称或代码查看股票详情",
       "detail_prompt_title": "输入股票名称或代码",
-      "detail_prompt_sub": "例如：stock detail 苹果 或 stock detail 600519"
+      "detail_prompt_sub": "例如：stock detail 苹果 或 stock detail 600519",
+      "column_avg_cost": "每股平均成本",
+      "column_shares": "持股数量",
+      "action_position": "编辑持仓",
+      "notify_invalid_position": "请输入非负数，或将两项留空以清除持仓。"
     }
   },
   "Commands": [
