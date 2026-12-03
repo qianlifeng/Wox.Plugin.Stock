@@ -9,14 +9,181 @@
   "Author": "qianlifeng",
   "Version": "1.2.0",
   "MinWoxVersion": "2.5.0",
-  "Runtime": "nodejs",
+  "Runtime": "WASM",
   "Website": "https://github.com/qianlifeng/Wox.Plugin.Stock",
-  "Entry": "index.js",
+  "Entry": "wox_plugin_stock.wasm",
   "Icon": "relative:images/app.png",
   "SupportedOS": [
     "windows",
     "linux",
     "darwin"
+  ],
+  "Lifecycle": {
+    "Mode": "scheduled",
+    "Reason": "Refresh watchlist stock quotes every minute.",
+    "IntervalSeconds": 60,
+    "Handler": "refresh_watchlist"
+  },
+  "Permissions": {
+    "Network": [
+      "searchadapter.eastmoney.com",
+      "push2delay.eastmoney.com",
+      "qt.gtimg.cn",
+      "query1.finance.yahoo.com",
+      "financialmodelingprep.com"
+    ],
+    "Capabilities": [
+      "clipboard",
+      "open_url"
+    ]
+  },
+  "PluginTools": [
+    {
+      "Name": "search_stocks",
+      "Description": "i18n:tool_search",
+      "InputSchema": {
+        "type": "object",
+        "properties": {
+          "text": { "type": "string" },
+          "market": { "type": "string", "enum": ["all", "a", "hk", "us"] }
+        },
+        "required": ["text"],
+        "additionalProperties": false
+      },
+      "OutputSchema": {
+        "type": "object",
+        "properties": {
+          "providerId": { "type": "string" },
+          "instruments": { "type": "array" }
+        },
+        "required": ["providerId", "instruments"]
+      },
+      "Annotations": {
+        "ReadOnly": true,
+        "Destructive": false,
+        "Idempotent": true,
+        "RequiresUI": false
+      },
+      "Handler": "search_stocks"
+    },
+    {
+      "Name": "get_quotes",
+      "Description": "i18n:tool_quotes",
+      "InputSchema": {
+        "type": "object",
+        "properties": {
+          "instruments": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "code": { "type": "string" },
+                "name": { "type": "string" },
+                "market": { "type": "string", "enum": ["a", "hk", "us"] },
+                "quoteId": { "type": "string" }
+              },
+              "required": ["code", "market"]
+            }
+          }
+        },
+        "required": ["instruments"],
+        "additionalProperties": false
+      },
+      "OutputSchema": {
+        "type": "object",
+        "properties": {
+          "quotes": { "type": "array" }
+        },
+        "required": ["quotes"]
+      },
+      "Annotations": {
+        "ReadOnly": true,
+        "Destructive": false,
+        "Idempotent": true,
+        "RequiresUI": false
+      },
+      "Handler": "get_quotes"
+    },
+    {
+      "Name": "list_watchlist",
+      "Description": "i18n:tool_list",
+      "InputSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "OutputSchema": {
+        "type": "object",
+        "properties": {
+          "instruments": { "type": "array" }
+        },
+        "required": ["instruments"]
+      },
+      "Annotations": {
+        "ReadOnly": true,
+        "Destructive": false,
+        "Idempotent": true,
+        "RequiresUI": false
+      },
+      "Handler": "list_watchlist"
+    },
+    {
+      "Name": "add_watchlist",
+      "Description": "i18n:tool_add",
+      "InputSchema": {
+        "type": "object",
+        "properties": {
+          "code": { "type": "string" },
+          "name": { "type": "string" },
+          "market": { "type": "string", "enum": ["a", "hk", "us"] },
+          "quoteId": { "type": "string" }
+        },
+        "required": ["code", "market"],
+        "additionalProperties": false
+      },
+      "OutputSchema": {
+        "type": "object",
+        "properties": {
+          "added": { "type": "boolean" },
+          "reason": { "type": "string" }
+        },
+        "required": ["added", "reason"]
+      },
+      "Annotations": {
+        "ReadOnly": false,
+        "Destructive": false,
+        "Idempotent": true,
+        "RequiresUI": false
+      },
+      "Handler": "add_watchlist"
+    },
+    {
+      "Name": "remove_watchlist",
+      "Description": "i18n:tool_remove",
+      "InputSchema": {
+        "type": "object",
+        "properties": {
+          "code": { "type": "string" },
+          "market": { "type": "string" },
+          "quoteId": { "type": "string" }
+        },
+        "additionalProperties": false
+      },
+      "OutputSchema": {
+        "type": "object",
+        "properties": {
+          "removed": { "type": "boolean" }
+        },
+        "required": ["removed"]
+      },
+      "Annotations": {
+        "ReadOnly": false,
+        "Destructive": true,
+        "Idempotent": true,
+        "RequiresUI": false
+      },
+      "Handler": "remove_watchlist"
+    }
   ],
   "Features": [
     {
