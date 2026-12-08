@@ -27,8 +27,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use wox_plugin::types::{
     CopyParams, InitParams, LogLevel, OpenUrlOption, PlainQuery, Query, QueryLayout,
     QueryRefinement, QueryRefinementOption, QueryResponse, QueryResult, QueryResultAction,
-    QueryResultTail, ReadCacheOption, RefreshQueryParam, SetSettingOption, ShowToastMsgOption,
-    UpdatableResult, WoxImage, WriteCacheOption,
+    QueryResultRestore, QueryResultTail, ReadCacheOption, RefreshQueryParam,
+    RestoreQueryResultRequest, SetSettingOption, ShowToastMsgOption, UpdatableResult, WoxImage,
+    WriteCacheOption,
 };
 use wox_plugin::{export_wox_plugin, Context, PluginResult, WoxApi, WoxPlugin};
 
@@ -486,7 +487,7 @@ fn build_quote_result(
                 }
             })
             .with_icon(action_open_icon())
-            .with_context_data(ctx_data),
+            .with_context_data(ctx_data.clone()),
         );
     }
 
@@ -550,6 +551,11 @@ fn build_quote_result(
         .with_icon(logo_icon(instrument).unwrap_or_else(|| quote_icon(quote.and_then(|q| q.change))))
         .with_score(score)
         .with_identity_key(format!("stock:{}:{}", instrument.market.as_str(), instrument.code))
+        .with_restore(
+            QueryResultRestore::new()
+                .with_data(ctx_data)
+                .with_dynamic(true),
+        )
         .with_tails(tails)
         .with_actions(actions)
 }
@@ -907,63 +913,6 @@ impl WoxPlugin for StockPlugin {
             refresh_watchlist_quotes(cb_ctx, wox_api, &state_set, &cache_set);
         });
 
-        let state_mru = Arc::clone(&self.state);
-        let cache_mru = Arc::clone(&self.cache);
-        api.on_mru_restore(ctx, move |mru_ctx, wox_api, data| {
-            let market = data.context_data.get("market").map(String::as_str).unwrap_or("");
-            let code = data.context_data.get("code").map(String::as_str).unwrap_or("");
-            let name = data.context_data.get("name").cloned().unwrap_or_default();
-            let quote_id = data.context_data.get("quoteId").cloned().unwrap_or_default();
-            let inst = normalize_instrument(&RawInstrument {
-                market: market.to_string(),
-                code: serde_json::Value::String(code.to_string()),
-                name,
-                quote_id,
-                ..Default::default()
-            })?;
-            let now = now_secs();
-            let (quote, watchlist, platform, tail_color, labels) = {
-                let guard = state_mru.lock().ok()?;
-                let quote = cache_mru
-                    .lock()
-                    .ok()
-                    .and_then(|mut c| cached_quote_for(&guard, &mut c, &inst, now));
-                let labels = if guard.labels_cache.is_empty() {
-                    manifest_i18n_en()
-                } else {
-                    guard.labels_cache.clone()
-                };
-                (
-                    quote,
-                    guard.watchlist.clone(),
-                    guard.platform.clone(),
-                    guard.tail_color.clone(),
-                    labels,
-                )
-            };
-            let mut restored_inst = inst;
-            if let Some(q) = quote.as_ref().filter(|q| !q.name.is_empty()) {
-                restored_inst.name = q.name.clone();
-            }
-            let raw_q = format!("stock {}", restored_inst.code);
-            Some(build_quote_result(
-                mru_ctx,
-                wox_api,
-                &state_mru,
-                &cache_mru,
-                &restored_inst,
-                quote.as_ref(),
-                &watchlist,
-                &platform,
-                &tail_color,
-                &labels,
-                100,
-                &raw_q,
-                None,
-                now,
-            ))
-        });
-
         Ok(())
     }
 
@@ -1292,6 +1241,124 @@ impl WoxPlugin for StockPlugin {
             refresh_watchlist_quotes(ctx, api, &self.state, &self.cache);
         }
         Ok(())
+    }
+
+    fn restore_query_result(
+        &mut self,
+        ctx: &Context,
+        api: &WoxApi,
+        request: RestoreQueryResultRequest,
+    ) -> PluginResult<Option<QueryResult>> {
+        let (fallback_market, fallback_code) = request
+            .identity_key
+            .strip_prefix("stock:")
+            .and_then(|rest| rest.split_once(':'))
+            .unwrap_or(("", ""));
+        let market = request
+            .data
+            .get("market")
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fallback_market);
+        let code = request
+            .data
+            .get("code")
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fallback_code);
+        let name = request
+            .data
+            .get("name")
+            .cloned()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| request.title.clone());
+        let quote_id = request.data.get("quoteId").cloned().unwrap_or_default();
+        let Some(mut inst) = normalize_instrument(&RawInstrument {
+            market: market.to_string(),
+            code: serde_json::Value::String(code.to_string()),
+            name,
+            quote_id,
+            ..Default::default()
+        }) else {
+            return Ok(None);
+        };
+
+        let colors = api.get_theme_colors(ctx);
+        let (watchlist, platform, tail_color) = {
+            let Ok(mut guard) = self.state.lock() else {
+                return Err("stock plugin state unavailable".to_string());
+            };
+            if colors.text.starts_with('#') && colors.text.len() == 7 {
+                guard.tail_color = colors.text;
+            }
+            if let Some(watched) = guard.watchlist.iter().find(|row| same_instrument(row, &inst)) {
+                if inst.quote_id.is_empty() && !watched.quote_id.is_empty() {
+                    inst.quote_id = watched.quote_id.clone();
+                }
+                if inst.name == inst.code && !watched.name.is_empty() {
+                    inst.name = watched.name.clone();
+                }
+            }
+            (
+                guard.watchlist.clone(),
+                guard.platform.clone(),
+                guard.tail_color.clone(),
+            )
+        };
+
+        let now = now_secs();
+        let fetcher = WoxHttpFetcher { ctx, api };
+        let mut failures = Vec::new();
+        let quote = {
+            let Ok(mut c) = self.cache.lock() else {
+                return Err("stock cache unavailable".to_string());
+            };
+            quotes_with_fallback(
+                std::slice::from_ref(&inst),
+                &mut c,
+                now,
+                &fetcher,
+                &mut failures,
+            )
+            .into_iter()
+            .next()
+            .flatten()
+        };
+
+        let Some(q) = quote else {
+            if !failures.is_empty() {
+                return Err(failures.join("; "));
+            }
+            return Ok(None);
+        };
+
+        if let Ok(mut guard) = self.state.lock() {
+            if guard.watchlist.iter().any(|row| same_instrument(row, &inst)) {
+                guard.watchlist_quotes.insert(instrument_key(&inst), q.clone());
+            }
+        }
+
+        if !q.name.is_empty() {
+            inst.name = q.name.clone();
+        }
+        let labels = load_labels(ctx, api, &self.state);
+        let raw_q = format!("stock {}", inst.code);
+        Ok(Some(build_quote_result(
+            ctx,
+            api,
+            &self.state,
+            &self.cache,
+            &inst,
+            Some(&q),
+            &watchlist,
+            &platform,
+            &tail_color,
+            &labels,
+            100,
+            &raw_q,
+            None,
+            now,
+        )))
     }
 
     fn on_manifest_tool(

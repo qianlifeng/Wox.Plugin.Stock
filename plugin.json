@@ -194,12 +194,6 @@
     },
     {
       "Name": "ignoreAutoScore"
-    },
-    {
-      "Name": "mru",
-      "Params": {
-        "HashBy": "identityKey"
-      }
     }
   ],
   "SettingDefinitions": [
