@@ -13,13 +13,13 @@ use crate::instruments::{
 };
 use crate::presentation::{
     action_add_icon, action_copy_icon, action_delete_icon, action_open_icon, badge_svg,
-    context_data, format_fixed, format_relative_time, is_position_sort, logo_icon,
+    context_data, format_price, format_relative_time, is_position_sort, logo_icon,
     order_quote_rows, primary_hotkey, query_text, quote_badge_widths, quote_badges, quote_icon,
     selected_sort, POSITION_SORT_KEYS, SORT_CHANGE_ASC, SORT_CHANGE_DESC, SORT_DEFAULT,
 };
 use crate::providers::{
-    currency_for_market, quotes_with_fallback, search_with_fallback, ProviderId, Quote, TtlCache,
-    WoxHttpFetcher, QUOTE_TTL_SECS,
+    currency_for_market, market_provider_order, quotes_with_fallback, search_with_fallback, Quote,
+    TtlCache, WoxHttpFetcher, QUOTE_TTL_SECS,
 };
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -134,6 +134,7 @@ fn load_labels(ctx: &Context, api: &WoxApi, state: &Arc<Mutex<SharedState>>) -> 
         "market_a",
         "market_hk",
         "market_us",
+        "market_crypto",
         "empty_watchlist_title",
         "empty_watchlist_sub",
         "empty_title",
@@ -143,6 +144,7 @@ fn load_labels(ctx: &Context, api: &WoxApi, state: &Arc<Mutex<SharedState>>) -> 
         "source_eastmoney",
         "source_tencent",
         "source_yahoo",
+        "source_binance",
         "relative_now",
         "relative_minute",
         "relative_minutes",
@@ -454,7 +456,7 @@ fn build_quote_result(
     }
 
     if let Some(q) = quote {
-        let price_text = format_fixed(Some(q.price), 2);
+        let price_text = format_price(Some(q.price));
         actions.push(
             api.action(ctx, "i18n:action_copy_price", move |act_ctx, wox_api, _| {
                 wox_api.copy(act_ctx, CopyParams::text(price_text.clone()));
@@ -483,7 +485,12 @@ fn build_quote_result(
     let page_url = quote
         .map(|q| q.page_url.clone())
         .filter(|u| !u.is_empty())
-        .unwrap_or_else(|| ProviderId::Eastmoney.page_url(instrument));
+        .unwrap_or_else(|| {
+            market_provider_order(instrument.market)
+                .first()
+                .map(|p| p.page_url(instrument))
+                .unwrap_or_default()
+        });
     if !page_url.is_empty() {
         actions.push(
             api.action(ctx, "i18n:action_open", move |act_ctx, wox_api, _| {
@@ -1435,7 +1442,7 @@ mod tests {
     use crate::instruments::{infer_instrument, select_search_hits, EastMoneySuggestRow, Market};
     use crate::providers::{
         parse_eastmoney_single, parse_exchange_time, parse_tencent_quotes, parse_yahoo_chart,
-        HttpFetcher,
+        HttpFetcher, ProviderId,
     };
 
     struct MockFetcher {
@@ -1465,7 +1472,14 @@ mod tests {
         let tools = raw["PluginTools"].as_array().expect("PluginTools array");
         assert_eq!(tools.len(), 5);
         let net = raw["Permissions"]["Network"].as_array().unwrap();
-        assert_eq!(net.len(), 5);
+        assert_eq!(net.len(), 6);
+        assert!(net.iter().any(|v| v.as_str() == Some("data-api.binance.vision")));
+        assert!(!net.iter().any(|v| v.as_str() == Some("www.okx.com")));
+        for lang in ["en_US", "zh_CN"] {
+            assert!(raw["I18n"][lang]["market_crypto"].as_str().is_some());
+            assert!(raw["I18n"][lang]["source_binance"].as_str().is_some());
+            assert!(raw["I18n"][lang]["source_okx"].is_null());
+        }
     }
 
     #[test]
@@ -1604,5 +1618,280 @@ mod tests {
         let q = decoded.get("us:TSLA").expect("decoded TSLA");
         assert_eq!(q.price, 424.59);
         assert_eq!(q.extended.as_ref().unwrap().session, "post");
+    }
+
+    #[test]
+    fn crypto_normalization_and_provider_symbols() {
+        let cases = [
+            ("BTC", "BTC"),
+            ("btc", "BTC"),
+            ("BTC-USD", "BTC"),
+            ("BTC/USDT", "BTC"),
+            ("BTCUSDT", "BTC"),
+            ("USDT", "USDT"),
+        ];
+        for (input, expected) in cases {
+            let inst = normalize_instrument(&RawInstrument {
+                market: "crypto".into(),
+                code: serde_json::Value::String(input.into()),
+                ..Default::default()
+            })
+            .expect("valid crypto instrument");
+            assert_eq!(inst.code, expected, "input={input}");
+        }
+        assert!(normalize_instrument(&RawInstrument {
+            market: "crypto".into(),
+            code: serde_json::Value::String("600519".into()),
+            ..Default::default()
+        })
+        .is_none());
+
+        let btc = Instrument {
+            market: Market::Crypto,
+            code: "BTC".into(),
+            name: "Bitcoin".into(),
+            quote_id: String::new(),
+            avg_cost: String::new(),
+            shares: String::new(),
+        };
+        assert_eq!(ProviderId::Binance.symbol_for(&btc), "BTCUSDT");
+        assert_eq!(ProviderId::Yahoo.symbol_for(&btc), "BTC-USD");
+
+        let usdt = Instrument {
+            market: Market::Crypto,
+            code: "USDT".into(),
+            name: "Tether".into(),
+            quote_id: String::new(),
+            avg_cost: String::new(),
+            shares: String::new(),
+        };
+        assert_eq!(ProviderId::Binance.symbol_for(&usdt), "");
+        assert_eq!(ProviderId::Yahoo.symbol_for(&usdt), "USDT-USD");
+    }
+
+    #[test]
+    fn crypto_search_catalog_and_yahoo_disambiguation() {
+        let mut responses = HashMap::new();
+        responses.insert(
+            "searchadapter.eastmoney.com".into(),
+            Ok(r#"{"QuotationCodeTable":{"Data":[{"Code":"BTC","Name":"Grayscale Bitcoin Mini Trust ETF","PinYin":"GBTC","Classify":"UsStock","QuoteID":"107.BTC","SecurityTypeName":"美股"}]}}"#.into()),
+        );
+        responses.insert(
+            "query1.finance.yahoo.com/v1/finance/search?q=BONK".into(),
+            Ok(r#"{"quotes":[{"quoteType":"CRYPTOCURRENCY","symbol":"BONK-USD","shortname":"Bonk USD"},{"quoteType":"CRYPTOCURRENCY","symbol":"BONK30674-USD","shortname":"Bonk on Base USD"},{"quoteType":"CRYPTOCURRENCY","symbol":"BABYBONK28801-USD","shortname":"Baby Bonk USD"}]}"#.into()),
+        );
+        responses.insert(
+            "query1.finance.yahoo.com/v1/finance/search?q=AAPL".into(),
+            Ok(r#"{"quotes":[{"quoteType":"EQUITY","symbol":"AAPL","shortname":"Apple Inc."}]}"#.into()),
+        );
+        let fetcher = MockFetcher { responses };
+        let mut cache = TtlCache::new(60);
+        let mut failures = Vec::new();
+
+        // "BTC" returns Crypto BTC first, alongside Eastmoney US BTC (if not filtered as ETF).
+        let btc_res = search_with_fallback("BTC", MARKETS, &mut cache, 100, &fetcher, &mut failures).unwrap();
+        assert!(!btc_res.instruments.is_empty());
+        assert_eq!(btc_res.instruments[0].market, Market::Crypto);
+        assert_eq!(btc_res.instruments[0].code, "BTC");
+        assert_eq!(btc_res.instruments[0].name, "Bitcoin");
+
+        // "比特币" resolves from catalog without calling Yahoo.
+        let zh_res = search_with_fallback("比特币", MARKETS, &mut cache, 100, &fetcher, &mut failures).unwrap();
+        assert_eq!(zh_res.instruments.len(), 1);
+        assert_eq!(zh_res.instruments[0].market, Market::Crypto);
+        assert_eq!(zh_res.instruments[0].code, "BTC");
+
+        // "BONK" hits Yahoo CRYPTOCURRENCY and filters out spam copycats.
+        let bonk_res = search_with_fallback("BONK", &[Market::Crypto], &mut cache, 100, &fetcher, &mut failures).unwrap();
+        assert_eq!(bonk_res.instruments.len(), 1);
+        assert_eq!(bonk_res.instruments[0].code, "BONK");
+        assert_eq!(bonk_res.instruments[0].name, "Bonk");
+
+        // "PEPE" resolves to PEPE with CMC quote_id for Yahoo and clean symbols for Binance/OKX.
+        let pepe_res = search_with_fallback("PEPE", &[Market::Crypto], &mut cache, 100, &fetcher, &mut failures).unwrap();
+        assert_eq!(pepe_res.instruments.len(), 1);
+        let pepe = &pepe_res.instruments[0];
+        assert_eq!(pepe.code, "PEPE");
+        assert_eq!(pepe.quote_id, "PEPE24478-USD");
+        assert_eq!(ProviderId::Binance.symbol_for(pepe), "PEPEUSDT");
+        assert_eq!(ProviderId::Yahoo.symbol_for(pepe), "PEPE24478-USD");
+
+        // "BTCUSDT" resolves to Crypto BTC.
+        let pair_res = search_with_fallback("BTCUSDT", MARKETS, &mut cache, 100, &fetcher, &mut failures).unwrap();
+        assert_eq!(pair_res.instruments.len(), 1);
+        assert_eq!(pair_res.instruments[0].market, Market::Crypto);
+        assert_eq!(pair_res.instruments[0].code, "BTC");
+
+        // "AAPL" returns US AAPL without crypto pollution.
+        let aapl_res = search_with_fallback("AAPL", MARKETS, &mut cache, 100, &fetcher, &mut failures).unwrap();
+        assert_eq!(aapl_res.instruments.len(), 1);
+        assert_eq!(aapl_res.instruments[0].market, Market::Us);
+        assert_eq!(aapl_res.instruments[0].code, "AAPL");
+    }
+
+    #[test]
+    fn crypto_quote_parsers_and_fallback_chain() {
+        use crate::providers::parse_binance_ticker;
+
+        let bn_btc = parse_binance_ticker(
+            r#"{"symbol":"BTCUSDT","lastPrice":"50706.16","priceChange":"4263.02","priceChangePercent":"9.179","closeTime":1796832988013}"#,
+        )
+        .unwrap();
+        assert_eq!(bn_btc.provider_id, ProviderId::Binance);
+        assert!((bn_btc.price - 50706.16).abs() < 1e-6);
+        assert_eq!(bn_btc.time, 1796832988);
+
+        let bn_pepe = parse_binance_ticker(
+            r#"{"symbol":"PEPEUSDT","lastPrice":"0.00000370","priceChange":"0.00000010","priceChangePercent":"2.778","closeTime":1796833077076}"#,
+        )
+        .unwrap();
+        assert!((bn_pepe.price - 0.0000037).abs() < 1e-12);
+
+        // Fallback: Binance fails -> Yahoo succeeds; USDT skips Binance -> Yahoo succeeds.
+        let mut responses = HashMap::new();
+        responses.insert("data-api.binance.vision".into(), Err("timeout".into()));
+        responses.insert(
+            "query1.finance.yahoo.com/v8/finance/chart/BTC-USD".into(),
+            Ok(r#"{"chart":{"result":[{"meta":{"symbol":"BTC-USD","instrumentType":"CRYPTOCURRENCY","shortName":"Bitcoin USD","regularMarketPrice":50671.3,"fulldayChange":4429.98,"regularMarketChangePercent":9.58,"currency":"USD","regularMarketTime":1796832981}}]}}"#.into()),
+        );
+        responses.insert(
+            "query1.finance.yahoo.com/v8/finance/chart/USDT-USD".into(),
+            Ok(r#"{"chart":{"result":[{"meta":{"symbol":"USDT-USD","instrumentType":"CRYPTOCURRENCY","shortName":"Tether USDt USD","regularMarketPrice":1.0,"fulldayChange":0.0001,"regularMarketChangePercent":0.01,"currency":"USD","regularMarketTime":1796832981}}]}}"#.into()),
+        );
+        let fetcher = MockFetcher { responses };
+        let btc = Instrument {
+            market: Market::Crypto,
+            code: "BTC".into(),
+            name: "Bitcoin".into(),
+            quote_id: String::new(),
+            avg_cost: String::new(),
+            shares: String::new(),
+        };
+        let usdt = Instrument {
+            market: Market::Crypto,
+            code: "USDT".into(),
+            name: "Tether".into(),
+            quote_id: String::new(),
+            avg_cost: String::new(),
+            shares: String::new(),
+        };
+        let mut cache = TtlCache::new(60);
+        let mut failures = Vec::new();
+        let out = quotes_with_fallback(&[btc, usdt], &mut cache, 1796833000, &fetcher, &mut failures);
+        assert_eq!(out[0].as_ref().unwrap().provider_id, ProviderId::Yahoo);
+        assert_eq!(out[0].as_ref().unwrap().name, "Bitcoin");
+        assert!((out[0].as_ref().unwrap().price - 50671.3).abs() < 1e-6);
+        assert_eq!(out[1].as_ref().unwrap().provider_id, ProviderId::Yahoo);
+        assert!((out[1].as_ref().unwrap().price - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn crypto_history_and_sub_dollar_formatting() {
+        use crate::history::get_history;
+
+        let btc = Instrument {
+            market: Market::Crypto,
+            code: "BTC".into(),
+            name: "Bitcoin".into(),
+            quote_id: String::new(),
+            avg_cost: String::new(),
+            shares: String::new(),
+        };
+        let mut responses = HashMap::new();
+        responses.insert(
+            "data-api.binance.vision/api/v3/klines".into(),
+            Ok(r#"[[1796601600000,"46428.48","48766.96","45867.57","47428.06"],[1796688000000,"47427.88","48168.00","46191.05","47328.08"]]"#.into()),
+        );
+        let fetcher = MockFetcher { responses };
+        let hist = get_history(&btc, "year", &fetcher).unwrap();
+        assert_eq!(hist.points.len(), 2);
+        assert_eq!(hist.points[0].time, 1796601600);
+        assert!((hist.points[0].price - 47428.06).abs() < 1e-6);
+
+        // Fallback to Yahoo chart when Binance fails.
+        let mut fallback_responses = HashMap::new();
+        fallback_responses.insert("data-api.binance.vision".into(), Err("blocked".into()));
+        fallback_responses.insert(
+            "query1.finance.yahoo.com/v8/finance/chart/BTC-USD".into(),
+            Ok(r#"{"chart":{"result":[{"meta":{"exchangeTimezoneName":"UTC"},"timestamp":[1796601600,1796688000],"indicators":{"quote":[{"close":[47428.06,47328.08]}]}}]}}"#.into()),
+        );
+        let fallback_fetcher = MockFetcher {
+            responses: fallback_responses,
+        };
+        let hist_fb = get_history(&btc, "year", &fallback_fetcher).unwrap();
+        assert_eq!(hist_fb.points.len(), 2);
+
+        assert_eq!(format_price(Some(50706.16)), "50706.16");
+        assert_eq!(format_price(Some(0.6072)), "0.6072");
+        assert_eq!(format_price(Some(0.0000037)), "0.00000370");
+    }
+
+    #[test]
+    fn detail_cost_label_renders_on_dashed_line() {
+        use crate::history::{HistoryPoint, HistorySeries};
+
+        let inst = Instrument {
+            market: Market::Us,
+            code: "AMD".into(),
+            name: "Advanced Micro Devices, Inc.".into(),
+            quote_id: String::new(),
+            avg_cost: "112.78".into(),
+            shares: "10".into(),
+        };
+        let hist = HistorySeries {
+            points: vec![
+                HistoryPoint { time: 1760000000, price: 200.0 },
+                HistoryPoint { time: 1770000000, price: 450.0 },
+            ],
+            timezone: "America/New_York".into(),
+        };
+
+        // Cost below series low -> label placed above dashed line (justifyContent: "end").
+        let tree_low = build_detail_tree(
+            &inst,
+            None,
+            &DetailState {
+                period: "year".into(),
+                avg_cost: Some(112.78),
+                history: Some(hist.clone()),
+                loading: false,
+                error: false,
+                logo: None,
+                visible: true,
+            },
+            detail_labels("en_US"),
+        );
+        let chart_low = &tree_low["root"]["children"][1];
+        let marker_low = &chart_low["children"][0]["children"][0]["children"][0]["children"][2];
+        assert_eq!(marker_low["children"][0]["props"]["style"]["justifyContent"], "end");
+        assert_eq!(
+            marker_low["children"][0]["children"][0]["children"][0]["props"]["text"],
+            "Cost $112.78"
+        );
+        let time_axis_low = chart_low["children"][1].to_string();
+        assert!(!time_axis_low.contains("Cost $112.78"));
+
+        // Cost above series high -> label placed below dashed line (justifyContent: "start").
+        let tree_high = build_detail_tree(
+            &inst,
+            None,
+            &DetailState {
+                period: "year".into(),
+                avg_cost: Some(600.0),
+                history: Some(hist),
+                loading: false,
+                error: false,
+                logo: None,
+                visible: true,
+            },
+            detail_labels("en_US"),
+        );
+        let marker_high =
+            &tree_high["root"]["children"][1]["children"][0]["children"][0]["children"][0]["children"][2];
+        assert_eq!(marker_high["children"][1]["props"]["style"]["justifyContent"], "start");
+        assert_eq!(
+            marker_high["children"][1]["children"][0]["children"][0]["props"]["text"],
+            "Cost $600"
+        );
     }
 }

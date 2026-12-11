@@ -73,7 +73,8 @@
       "push2delay.eastmoney.com",
       "qt.gtimg.cn",
       "query1.finance.yahoo.com",
-      "financialmodelingprep.com"
+      "financialmodelingprep.com",
+      "data-api.binance.vision"
     ],
     "Capabilities": [
       "clipboard_write",
@@ -88,7 +89,7 @@
         "type": "object",
         "properties": {
           "text": { "type": "string" },
-          "market": { "type": "string", "enum": ["all", "a", "hk", "us"] }
+          "market": { "type": "string", "enum": ["all", "a", "hk", "us", "crypto"] }
         },
         "required": ["text"],
         "additionalProperties": false
@@ -122,7 +123,7 @@
               "properties": {
                 "code": { "type": "string" },
                 "name": { "type": "string" },
-                "market": { "type": "string", "enum": ["a", "hk", "us"] },
+                "market": { "type": "string", "enum": ["a", "hk", "us", "crypto"] },
                 "quoteId": { "type": "string" }
               },
               "required": ["code", "market"]
@@ -178,7 +179,7 @@
         "properties": {
           "code": { "type": "string" },
           "name": { "type": "string" },
-          "market": { "type": "string", "enum": ["a", "hk", "us"] },
+          "market": { "type": "string", "enum": ["a", "hk", "us", "crypto"] },
           "quoteId": { "type": "string" }
         },
         "required": ["code", "market"],
@@ -291,6 +292,10 @@
               {
                 "Label": "i18n:market_us",
                 "Value": "us"
+              },
+              {
+                "Label": "i18n:market_crypto",
+                "Value": "crypto"
               }
             ]
           },
@@ -322,7 +327,7 @@
   "I18n": {
     "en_US": {
       "plugin_name": "Stock",
-      "plugin_description": "Look up A-share, Hong Kong, and US quotes. Each market can use a different source.",
+      "plugin_description": "Look up A-share, Hong Kong, US, and crypto quotes. Each market can use a different source.",
       "setting_watchlist": "Watchlist",
       "widget_watchlist_description": "Prices and daily changes for the first 12 stocks in your watchlist.",
       "widget_stock_chart": "Stock chart",
@@ -339,7 +344,7 @@
       "widget_open_watchlist": "Open watchlist",
       "widget_view_details": "View details for {stock}",
       "widget_cached_quote": "Cached",
-      "setting_watchlist_tip": "Quotes refresh about once a minute. Each market has its own source order and tries the next source when one fails.\n\nAdd a row here, or use Add to watchlist on a search result:\n1. Code: 600519, 00700, or AAPL\n2. Market: A-share, Hong Kong, or US\n3. Name is optional. Quote ID is filled in when the source provides one.\nAverage cost per share and shares held are optional. You can also change these in Edit position on a watchlist result.",
+      "setting_watchlist_tip": "Quotes refresh about once a minute. Each market has its own source order and tries the next source when one fails.\n\nAdd a row here, or use Add to watchlist on a search result:\n1. Code: 600519, 00700, AAPL, or BTC\n2. Market: A-share, Hong Kong, US, or Crypto\n3. Name is optional. Quote ID is filled in when the source provides one.\nAverage cost per share and shares held are optional. You can also change these in Edit position on a watchlist result.",
       "column_name": "Name",
       "column_code": "Code",
       "column_market": "Market",
@@ -356,10 +361,11 @@
       "market_a": "A-share",
       "market_hk": "Hong Kong",
       "market_us": "US",
+      "market_crypto": "Crypto",
       "empty_watchlist_title": "Watchlist is empty",
-      "empty_watchlist_sub": "Type a name or code, such as 茅台, 600519, 00700, or AAPL",
+      "empty_watchlist_sub": "Type a name or code, such as 茅台, 600519, 00700, AAPL, or BTC",
       "empty_title": "No matching stock",
-      "empty_sub": "Try a code or a Chinese name",
+      "empty_sub": "Try a code, coin symbol, or Chinese name",
       "error_title": "Quote lookup failed",
       "quote_unavailable": "Quote unavailable",
       "action_copy_price": "Copy price",
@@ -378,6 +384,7 @@
       "source_eastmoney": "East Money",
       "source_tencent": "Tencent",
       "source_yahoo": "Yahoo",
+      "source_binance": "Binance",
       "relative_now": "Just now",
       "relative_minute": "{n} minute ago",
       "relative_minutes": "{n} minutes ago",
@@ -387,7 +394,7 @@
       "relative_days": "{n} days ago",
       "session_pre": "Pre",
       "session_post": "Post",
-      "tool_search": "Search A-share, Hong Kong, and US stocks by name or code",
+      "tool_search": "Search A-share, Hong Kong, US stocks, and cryptocurrencies by name or code",
       "tool_quotes": "Get cached-or-live quotes for known stocks. Tries the next source for a market when one fails.",
       "tool_list": "List watchlist stocks without prices",
       "tool_add": "Add a stock to the watchlist",
@@ -398,7 +405,7 @@
       "action_back": "Back to results",
       "command_detail": "Show a stock chart by name or code",
       "detail_prompt_title": "Enter a stock name or code",
-      "detail_prompt_sub": "For example: stock detail Apple or stock detail AAPL",
+      "detail_prompt_sub": "For example: stock detail Apple, stock detail AAPL, or stock detail BTC",
       "column_avg_cost": "Average cost per share",
       "column_shares": "Shares held",
       "action_position": "Edit position",
@@ -406,7 +413,7 @@
     },
     "zh_CN": {
       "plugin_name": "股票",
-      "plugin_description": "查询 A 股、港股和美股报价。每个市场可以换自己的数据源。",
+      "plugin_description": "查询 A 股、港股、美股和加密货币报价。每个市场可以换自己的数据源。",
       "setting_watchlist": "自选股",
       "widget_watchlist_description": "查看自选列表中前 12 只股票的价格和当日涨跌幅。",
       "widget_stock_chart": "个股走势",
@@ -423,7 +430,7 @@
       "widget_open_watchlist": "打开自选股",
       "widget_view_details": "查看 {stock} 的行情详情",
       "widget_cached_quote": "缓存",
-      "setting_watchlist_tip": "报价大约每分钟刷新一次。每个市场有自己的数据源顺序，某个源失败时会尝试下一个。\n\n可以在这里添加，也可以在搜索结果里加入自选：\n1. 代码：600519、00700 或 AAPL\n2. 市场：A股、港股或美股\n3. 名称可以不填。行情 ID 能自动补上时会写上。\n每股平均成本和持股数量可留空，也可以在自选股的操作菜单中选择「编辑持仓」。",
+      "setting_watchlist_tip": "报价大约每分钟刷新一次。每个市场有自己的数据源顺序，某个源失败时会尝试下一个。\n\n可以在这里添加，也可以在搜索结果里加入自选：\n1. 代码：600519、00700、AAPL 或 BTC\n2. 市场：A股、港股、美股或加密货币\n3. 名称可以不填。行情 ID 能自动补上时会写上。\n每股平均成本和持股数量可留空，也可以在自选股的操作菜单中选择「编辑持仓」。",
       "column_name": "名称",
       "column_code": "代码",
       "column_market": "市场",
@@ -440,10 +447,11 @@
       "market_a": "A股",
       "market_hk": "港股",
       "market_us": "美股",
+      "market_crypto": "加密货币",
       "empty_watchlist_title": "自选股是空的",
-      "empty_watchlist_sub": "输入名称或代码，例如 茅台、600519、00700、AAPL",
+      "empty_watchlist_sub": "输入名称或代码，例如 茅台、600519、00700、AAPL、BTC",
       "empty_title": "没有匹配的股票",
-      "empty_sub": "试试代码或中文名",
+      "empty_sub": "试试代码、币种或中文名",
       "error_title": "行情查询失败",
       "quote_unavailable": "暂时没有报价",
       "action_copy_price": "复制价格",
@@ -462,6 +470,7 @@
       "source_eastmoney": "东方财富",
       "source_tencent": "腾讯",
       "source_yahoo": "Yahoo",
+      "source_binance": "币安",
       "relative_now": "刚刚",
       "relative_minute": "{n} 分钟前",
       "relative_minutes": "{n} 分钟前",
@@ -471,7 +480,7 @@
       "relative_days": "{n} 天前",
       "session_pre": "盘前",
       "session_post": "盘后",
-      "tool_search": "按名称或代码搜索 A 股、港股和美股",
+      "tool_search": "按名称或代码搜索 A 股、港股、美股和加密货币",
       "tool_quotes": "查询已知股票的报价。某个市场的数据源失败时会尝试该市场的下一个源。",
       "tool_list": "列出不带价格的自选股",
       "tool_add": "把股票加入自选",
@@ -482,7 +491,7 @@
       "action_back": "返回结果列表",
       "command_detail": "按名称或代码查看股票详情",
       "detail_prompt_title": "输入股票名称或代码",
-      "detail_prompt_sub": "例如：stock detail 苹果 或 stock detail 600519",
+      "detail_prompt_sub": "例如：stock detail 苹果、stock detail 600519 或 stock detail BTC",
       "column_avg_cost": "每股平均成本",
       "column_shares": "持股数量",
       "action_position": "编辑持仓",

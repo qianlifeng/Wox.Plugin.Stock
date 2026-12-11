@@ -1,7 +1,8 @@
 use crate::history::{find_period, get_history, HistorySeries, DEFAULT_PERIOD, PERIODS};
 use crate::instruments::{same_instrument, Instrument};
 use crate::presentation::{
-    format_date_label, logo_icon, price_symbol, primary_hotkey, quote_icon,
+    format_date_label, format_price, logo_icon, price_decimals, price_symbol, primary_hotkey,
+    quote_icon,
 };
 use crate::providers::{currency_for_market, quotes_with_fallback, Quote, TtlCache, WoxHttpFetcher};
 use base64::Engine as _;
@@ -91,20 +92,25 @@ fn col_node(children: Vec<Value>, style: Value) -> Value {
     })
 }
 
-fn fmt_num(value: Option<f64>, signed: bool) -> String {
+fn fmt_num_digits(value: Option<f64>, signed: bool, digits: usize) -> String {
     match value {
         Some(v) if v.is_finite() => {
             if signed && v > 0.0 {
-                format!("+{v:.2}")
+                format!("+{v:.digits$}")
             } else {
-                format!("{v:.2}")
+                format!("{v:.digits$}")
             }
         }
         _ => "—".to_string(),
     }
 }
 
+fn fmt_num(value: Option<f64>, signed: bool) -> String {
+    fmt_num_digits(value, signed, 2)
+}
+
 fn price_axis(low: f64, high: f64, suffix: &str) -> Value {
+    let digits = price_decimals(high.abs().max(low.abs()));
     let ticks: Vec<f64> = if (high - low).abs() < f64::EPSILON {
         vec![high]
     } else {
@@ -122,7 +128,7 @@ fn price_axis(low: f64, high: f64, suffix: &str) -> Value {
         .map(|price| {
             row_node(
                 vec![text_node(
-                    format!("{}{suffix}", fmt_num(Some(price), false)),
+                    format!("{}{suffix}", fmt_num_digits(Some(price), false, digits)),
                     json!({
                         "fontSize": 12,
                         "lineHeight": TICK_HEIGHT,
@@ -145,7 +151,7 @@ fn price_axis(low: f64, high: f64, suffix: &str) -> Value {
     )
 }
 
-fn cost_plot(mut plot: Value, low: f64, high: f64, cost: f64) -> (Value, f64, f64) {
+fn cost_plot(mut plot: Value, low: f64, high: f64, cost: f64, cost_legend: &str) -> (Value, f64, f64) {
     let mut band_low = low;
     let mut band_high = high;
     if (low - high).abs() < f64::EPSILON && (cost - low).abs() > f64::EPSILON {
@@ -182,15 +188,56 @@ fn cost_plot(mut plot: Value, low: f64, high: f64, cost: f64) -> (Value, f64, f6
         0.5
     };
     let mut marker = Vec::new();
-    if cost_fraction > 0.0 {
-        marker.push(spacer(cost_fraction));
-    }
     let dashes: Vec<Value> = (0..24)
         .map(|_| row_node(vec![], json!({ "flex": 1, "height": 2, "backgroundColor": "$warning" })))
         .collect();
-    marker.push(row_node(dashes, json!({ "gap": 3 })));
-    if cost_fraction < 1.0 {
-        marker.push(spacer(1.0 - cost_fraction));
+    let dash_row = row_node(dashes, json!({ "gap": 3 }));
+
+    if cost_legend.is_empty() {
+        if cost_fraction > 0.0 {
+            marker.push(spacer(cost_fraction));
+        }
+        marker.push(dash_row);
+        if cost_fraction < 1.0 {
+            marker.push(spacer(1.0 - cost_fraction));
+        }
+    } else {
+        let label_row = row_node(
+            vec![text_node(
+                cost_legend,
+                json!({ "color": "$warning", "fontSize": 12, "maxLines": 1 }),
+            )],
+            json!({ "justifyContent": "end", "padding": { "right": 4 } }),
+        );
+        if cost_fraction >= 0.12 {
+            marker.push(col_node(
+                vec![label_row],
+                json!({
+                    "flex": cost_fraction,
+                    "alignItems": "stretch",
+                    "justifyContent": "end",
+                    "padding": { "bottom": 4 }
+                }),
+            ));
+            marker.push(dash_row);
+            if cost_fraction < 1.0 {
+                marker.push(spacer(1.0 - cost_fraction));
+            }
+        } else {
+            if cost_fraction > 0.0 {
+                marker.push(spacer(cost_fraction));
+            }
+            marker.push(dash_row);
+            marker.push(col_node(
+                vec![label_row],
+                json!({
+                    "flex": 1.0 - cost_fraction,
+                    "alignItems": "stretch",
+                    "justifyContent": "start",
+                    "padding": { "top": 4 }
+                }),
+            ));
+        }
     }
     let grid: Vec<Value> = (0..GRID_LINES)
         .map(|_| row_node(vec![], json!({ "height": 1, "backgroundColor": "$border" })))
@@ -208,7 +255,7 @@ fn cost_plot(mut plot: Value, low: f64, high: f64, cost: f64) -> (Value, f64, f6
     (view, axis_low, axis_high)
 }
 
-fn time_axis(labels: &[String], cost_legend: &str) -> Value {
+fn time_axis(labels: &[String]) -> Value {
     let len = labels.len();
     let mut ticks: Vec<(usize, &str)> = if len < 2 {
         vec![(0, "center")]
@@ -231,24 +278,9 @@ fn time_axis(labels: &[String], cost_legend: &str) -> Value {
             )
         })
         .collect();
-    if cost_legend.is_empty() {
-        return row_node(
-            cells,
-            json!({ "gap": 4, "padding": { "left": 2, "right": Y_AXIS_WIDTH + 2.0 } }),
-        );
-    }
     row_node(
-        vec![
-            row_node(cells, json!({ "flex": 1, "gap": 4, "padding": { "horizontal": 2 } })),
-            row_node(
-                vec![text_node(
-                    cost_legend,
-                    json!({ "color": "$warning", "fontSize": 12, "maxLines": 1 }),
-                )],
-                json!({ "width": Y_AXIS_WIDTH, "justifyContent": "end" }),
-            ),
-        ],
-        json!({}),
+        cells,
+        json!({ "gap": 4, "padding": { "left": 2, "right": Y_AXIS_WIDTH + 2.0 } }),
     )
 }
 
@@ -330,13 +362,13 @@ pub fn build_detail_tree(
         json!({ "width": 220, "padding": 2, "borderColor": "$border", "borderWidth": 1, "borderRadius": 9 }),
     );
     let price_title = match quote {
-        Some(q) => format!("{} {}", fmt_num(Some(q.price), false), q.currency),
+        Some(q) => format!("{} {}", format_price(Some(q.price)), q.currency),
         None => t.missing.to_string(),
     };
     let price_sub = match quote {
         Some(q) => format!(
             "{} ({}%)",
-            fmt_num(q.change, true),
+            fmt_num_digits(q.change, true, price_decimals(q.price)),
             fmt_num(q.change_percent, true)
         ),
         None => String::new(),
@@ -401,10 +433,6 @@ pub fn build_detail_tree(
         });
         let low = values.iter().copied().fold(f64::INFINITY, f64::min);
         let high = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let (view, axis_low, axis_high) = match state.avg_cost {
-            Some(cost) if cost > 0.0 => cost_plot(plot, low, high, cost),
-            _ => (plot, low, high),
-        };
         let currency = quote
             .map(|q| q.currency.as_str())
             .filter(|c| !c.is_empty())
@@ -412,6 +440,10 @@ pub fn build_detail_tree(
         let cost_legend = match state.avg_cost {
             Some(cost) if cost > 0.0 => format!("{} {}{}", t.cost, price_symbol(currency), cost),
             _ => String::new(),
+        };
+        let (view, axis_low, axis_high) = match state.avg_cost {
+            Some(cost) if cost > 0.0 => cost_plot(plot, low, high, cost, &cost_legend),
+            _ => (plot, low, high),
         };
         col_node(
             vec![
@@ -425,7 +457,7 @@ pub fn build_detail_tree(
                     ],
                     json!({ "flex": 1, "alignItems": "stretch" }),
                 ),
-                time_axis(&point_labels, &cost_legend),
+                time_axis(&point_labels),
             ],
             json!({ "flex": 1, "gap": 2, "alignItems": "stretch" }),
         )

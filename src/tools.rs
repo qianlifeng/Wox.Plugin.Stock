@@ -60,7 +60,7 @@ fn search_tool(
     let Some(markets) = markets_for(market_str) else {
         return InvokePluginToolHandlerResult::err(
             "INVALID_ARGUMENTS",
-            "market must be all, a, hk, or us",
+            "market must be all, a, hk, us, or crypto",
         );
     };
     let fetcher = WoxHttpFetcher { ctx, api };

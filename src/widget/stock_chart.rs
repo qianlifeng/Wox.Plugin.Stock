@@ -108,7 +108,7 @@ pub(super) fn snapshots(
                     title_icon: logo_url(&stock).map(|url| format!("url:{url}")),
                     title_accessory: Some(vec![WidgetTextSpan {
                         text: unavailable.clone(),
-                        tone: None,
+                        ..Default::default()
                     }]),
                     chart: empty_chart(),
                     ..Default::default()
@@ -206,7 +206,7 @@ fn chart_page(
         .unwrap_or_else(|| currency_for_market(stock.market));
     let mut readings = vec![WidgetTextSpan {
         text: format!("{}{price:.2}", price_symbol(currency)),
-        tone: None,
+        ..Default::default()
     }];
     let (line_color, tone) = match percent {
         Some(pct) if pct > 0.0 => ("$success", Some(WidgetTextTone::Positive)),
@@ -217,6 +217,7 @@ fn chart_page(
         readings.push(WidgetTextSpan {
             text: format!("{}%", signed_fixed(Some(pct), 2)),
             tone,
+            ..Default::default()
         });
     }
     Some(WidgetChartPage {

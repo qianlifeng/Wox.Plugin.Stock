@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
-pub const MARKETS: &[Market] = &[Market::A, Market::Hk, Market::Us];
+pub const MARKETS: &[Market] = &[Market::A, Market::Hk, Market::Us, Market::Crypto];
 pub const MAX_SEARCH_RESULTS: usize = 8;
 pub const MAX_WATCHLIST: usize = 50;
 
@@ -11,6 +11,7 @@ pub enum Market {
     A,
     Hk,
     Us,
+    Crypto,
 }
 
 impl Market {
@@ -19,6 +20,7 @@ impl Market {
             Market::A => "a",
             Market::Hk => "hk",
             Market::Us => "us",
+            Market::Crypto => "crypto",
         }
     }
 
@@ -27,6 +29,7 @@ impl Market {
             "a" => Some(Market::A),
             "hk" => Some(Market::Hk),
             "us" => Some(Market::Us),
+            "crypto" => Some(Market::Crypto),
             _ => None,
         }
     }
@@ -125,6 +128,7 @@ pub fn normalize_instrument(raw: &RawInstrument) -> Option<Instrument> {
             }
             digits
         }
+        Market::Crypto => normalize_crypto_code(&raw_code)?,
     };
     let name = raw.name.trim();
     let name = if name.is_empty() {
@@ -290,8 +294,185 @@ pub fn is_valid_us_symbol(code: &str) -> bool {
     suffix_ok && (1..=5).contains(&base.len()) && base.iter().all(|b| b.is_ascii_uppercase())
 }
 
+pub fn is_valid_crypto_symbol(code: &str) -> bool {
+    let bytes = code.as_bytes();
+    (1..=15).contains(&bytes.len())
+        && bytes.iter().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        && bytes.iter().any(|b| b.is_ascii_uppercase())
+}
+
+pub fn normalize_crypto_code(raw: &str) -> Option<String> {
+    let upper = raw.trim().to_ascii_uppercase().replace('/', "-");
+    let base = if let Some(b) = upper.strip_suffix("-USDT") {
+        b
+    } else if let Some(b) = upper.strip_suffix("-USD") {
+        b
+    } else if upper.len() > 4 && upper.ends_with("USDT") {
+        &upper[..upper.len() - 4]
+    } else {
+        upper.as_str()
+    };
+    if is_valid_crypto_symbol(base) {
+        Some(base.to_string())
+    } else {
+        None
+    }
+}
+
+pub fn strip_yahoo_crypto_cmc_suffix(base: &str) -> &str {
+    let bytes = base.as_bytes();
+    let digit_count = bytes
+        .iter()
+        .rev()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    if digit_count >= 4 {
+        let prefix = &base[..base.len() - digit_count];
+        if prefix.len() >= 2 && prefix.bytes().all(|b| b.is_ascii_uppercase()) {
+            return prefix;
+        }
+    }
+    base
+}
+
+struct CryptoCatalogEntry {
+    code: &'static str,
+    name: &'static str,
+    yahoo_quote_id: &'static str,
+    aliases: &'static [&'static str],
+}
+
+const CRYPTO_CATALOG: &[CryptoCatalogEntry] = &[
+    CryptoCatalogEntry { code: "BTC", name: "Bitcoin", yahoo_quote_id: "", aliases: &["btc", "bitcoin", "比特币", "大饼"] },
+    CryptoCatalogEntry { code: "ETH", name: "Ethereum", yahoo_quote_id: "", aliases: &["eth", "ethereum", "ether", "以太坊", "以太币", "二饼"] },
+    CryptoCatalogEntry { code: "USDT", name: "Tether", yahoo_quote_id: "", aliases: &["usdt", "tether", "泰达币"] },
+    CryptoCatalogEntry { code: "BNB", name: "BNB", yahoo_quote_id: "", aliases: &["bnb", "binance coin", "币安币"] },
+    CryptoCatalogEntry { code: "SOL", name: "Solana", yahoo_quote_id: "", aliases: &["sol", "solana", "索拉纳"] },
+    CryptoCatalogEntry { code: "XRP", name: "XRP", yahoo_quote_id: "", aliases: &["xrp", "ripple", "瑞波币"] },
+    CryptoCatalogEntry { code: "USDC", name: "USD Coin", yahoo_quote_id: "", aliases: &["usdc", "usd coin"] },
+    CryptoCatalogEntry { code: "DOGE", name: "Dogecoin", yahoo_quote_id: "", aliases: &["doge", "dogecoin", "狗狗币"] },
+    CryptoCatalogEntry { code: "ADA", name: "Cardano", yahoo_quote_id: "", aliases: &["ada", "cardano", "艾达币"] },
+    CryptoCatalogEntry { code: "TRX", name: "TRON", yahoo_quote_id: "", aliases: &["trx", "tron", "波场"] },
+    CryptoCatalogEntry { code: "AVAX", name: "Avalanche", yahoo_quote_id: "", aliases: &["avax", "avalanche", "雪崩"] },
+    CryptoCatalogEntry { code: "SHIB", name: "Shiba Inu", yahoo_quote_id: "", aliases: &["shib", "shiba", "shiba inu", "柴犬币"] },
+    CryptoCatalogEntry { code: "TON", name: "Toncoin", yahoo_quote_id: "", aliases: &["ton", "toncoin"] },
+    CryptoCatalogEntry { code: "LINK", name: "Chainlink", yahoo_quote_id: "", aliases: &["link", "chainlink"] },
+    CryptoCatalogEntry { code: "DOT", name: "Polkadot", yahoo_quote_id: "", aliases: &["dot", "polkadot", "波卡"] },
+    CryptoCatalogEntry { code: "BCH", name: "Bitcoin Cash", yahoo_quote_id: "", aliases: &["bch", "bitcoin cash", "比特币现金"] },
+    CryptoCatalogEntry { code: "LTC", name: "Litecoin", yahoo_quote_id: "", aliases: &["ltc", "litecoin", "莱特币"] },
+    CryptoCatalogEntry { code: "SUI", name: "Sui", yahoo_quote_id: "SUI20947-USD", aliases: &["sui"] },
+    CryptoCatalogEntry { code: "PEPE", name: "Pepe", yahoo_quote_id: "PEPE24478-USD", aliases: &["pepe"] },
+    CryptoCatalogEntry { code: "UNI", name: "Uniswap", yahoo_quote_id: "", aliases: &["uni", "uniswap"] },
+    CryptoCatalogEntry { code: "NEAR", name: "NEAR Protocol", yahoo_quote_id: "", aliases: &["near"] },
+    CryptoCatalogEntry { code: "APT", name: "Aptos", yahoo_quote_id: "", aliases: &["apt", "aptos"] },
+    CryptoCatalogEntry { code: "ARB", name: "Arbitrum", yahoo_quote_id: "", aliases: &["arb", "arbitrum"] },
+    CryptoCatalogEntry { code: "OP", name: "Optimism", yahoo_quote_id: "", aliases: &["op", "optimism"] },
+    CryptoCatalogEntry { code: "AAVE", name: "Aave", yahoo_quote_id: "", aliases: &["aave"] },
+    CryptoCatalogEntry { code: "XLM", name: "Stellar", yahoo_quote_id: "", aliases: &["xlm", "stellar", "恒星币"] },
+    CryptoCatalogEntry { code: "ATOM", name: "Cosmos", yahoo_quote_id: "", aliases: &["atom", "cosmos", "阿童木"] },
+    CryptoCatalogEntry { code: "FIL", name: "Filecoin", yahoo_quote_id: "", aliases: &["fil", "filecoin"] },
+    CryptoCatalogEntry { code: "ETC", name: "Ethereum Classic", yahoo_quote_id: "", aliases: &["etc", "ethereum classic", "以太经典"] },
+    CryptoCatalogEntry { code: "XMR", name: "Monero", yahoo_quote_id: "", aliases: &["xmr", "monero", "门罗币"] },
+    CryptoCatalogEntry { code: "HBAR", name: "Hedera", yahoo_quote_id: "", aliases: &["hbar", "hedera"] },
+    CryptoCatalogEntry { code: "ICP", name: "Internet Computer", yahoo_quote_id: "", aliases: &["icp", "internet computer"] },
+    CryptoCatalogEntry { code: "POL", name: "Polygon", yahoo_quote_id: "", aliases: &["pol", "matic", "polygon", "马蹄"] },
+    CryptoCatalogEntry { code: "OKB", name: "OKB", yahoo_quote_id: "", aliases: &["okb"] },
+    CryptoCatalogEntry { code: "TRUMP", name: "Official Trump", yahoo_quote_id: "", aliases: &["trump"] },
+    CryptoCatalogEntry { code: "WLD", name: "Worldcoin", yahoo_quote_id: "", aliases: &["wld", "worldcoin", "世界币"] },
+    CryptoCatalogEntry { code: "TAO", name: "Bittensor", yahoo_quote_id: "", aliases: &["tao", "bittensor"] },
+    CryptoCatalogEntry { code: "HYPE", name: "Hyperliquid", yahoo_quote_id: "", aliases: &["hype", "hyperliquid"] },
+];
+
+fn crypto_from_catalog(entry: &CryptoCatalogEntry) -> Instrument {
+    Instrument {
+        market: Market::Crypto,
+        code: entry.code.to_string(),
+        name: entry.name.to_string(),
+        quote_id: entry.yahoo_quote_id.to_string(),
+        avg_cost: String::new(),
+        shares: String::new(),
+    }
+}
+
+pub fn parse_explicit_crypto_pair(text: &str) -> Option<Instrument> {
+    let upper = text.trim().to_ascii_uppercase().replace('/', "-");
+    let base = if let Some(b) = upper.strip_suffix("-USDT") {
+        b
+    } else if let Some(b) = upper.strip_suffix("-USD") {
+        b
+    } else if upper.len() > 4 && upper.ends_with("USDT") {
+        &upper[..upper.len() - 4]
+    } else {
+        return None;
+    };
+    if !is_valid_crypto_symbol(base) {
+        return None;
+    }
+    if let Some(entry) = CRYPTO_CATALOG.iter().find(|e| e.code == base) {
+        return Some(crypto_from_catalog(entry));
+    }
+    Some(Instrument {
+        market: Market::Crypto,
+        code: base.to_string(),
+        name: base.to_string(),
+        quote_id: String::new(),
+        avg_cost: String::new(),
+        shares: String::new(),
+    })
+}
+
+pub fn search_crypto_catalog(query: &str) -> (Vec<Instrument>, bool) {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return (Vec::new(), false);
+    }
+    if let Some(inst) = parse_explicit_crypto_pair(trimmed) {
+        return (vec![inst], true);
+    }
+    let needle = trimmed.to_ascii_lowercase();
+    let mut exact = Vec::new();
+    let mut partial = Vec::new();
+    let char_count = needle.chars().count();
+    let is_ascii = needle.is_ascii();
+    for entry in CRYPTO_CATALOG {
+        if entry.code.eq_ignore_ascii_case(&needle)
+            || entry
+                .aliases
+                .iter()
+                .any(|a| a.to_ascii_lowercase() == needle)
+        {
+            exact.push(crypto_from_catalog(entry));
+            continue;
+        }
+        if char_count >= 2 {
+            let matched = if !is_ascii {
+                entry.aliases.iter().any(|a| a.contains(&needle))
+            } else if needle.len() >= 3 {
+                entry.name.to_ascii_lowercase().starts_with(&needle)
+                    || entry
+                        .aliases
+                        .iter()
+                        .any(|a| a.to_ascii_lowercase().starts_with(&needle))
+            } else {
+                false
+            };
+            if matched {
+                partial.push(crypto_from_catalog(entry));
+            }
+        }
+    }
+    if !exact.is_empty() {
+        (exact, true)
+    } else {
+        (partial, false)
+    }
+}
+
 pub fn infer_instrument(text: &str) -> Option<Instrument> {
     let raw = text.trim();
+    if let Some(crypto) = parse_explicit_crypto_pair(raw) {
+        return Some(crypto);
+    }
     if raw.len() == 6 && raw.bytes().all(|b| b.is_ascii_digit()) {
         let first = raw.as_bytes()[0];
         let quote_id = if first == b'6' || first == b'9' {

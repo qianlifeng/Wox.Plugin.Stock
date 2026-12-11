@@ -233,6 +233,29 @@ pub fn badge_svg(
     }
 }
 
+pub fn price_decimals(value: f64) -> usize {
+    let abs = value.abs();
+    if abs == 0.0 || abs >= 1.0 {
+        2
+    } else if abs >= 0.01 {
+        4
+    } else if abs >= 0.0001 {
+        6
+    } else {
+        8
+    }
+}
+
+pub fn format_price(value: Option<f64>) -> String {
+    match value {
+        Some(v) if v.is_finite() => {
+            let digits = price_decimals(v);
+            format!("{v:.digits$}")
+        }
+        _ => String::new(),
+    }
+}
+
 pub fn format_fixed(value: Option<f64>, digits: usize) -> String {
     match value {
         Some(v) if v.is_finite() => format!("{v:.digits$}"),
@@ -365,7 +388,7 @@ pub fn quote_badges(
     labels: &HashMap<String, String>,
 ) -> Vec<BadgeEntry> {
     let pos = position_badges(holding, quote);
-    let price_text = format_fixed(quote.map(|q| q.price), 2);
+    let price_text = format_price(quote.map(|q| q.price));
     let pct = signed_fixed(quote.and_then(|q| q.change_percent), 2);
     let ext = quote.and_then(|q| q.extended.as_ref());
     let ext_pct = signed_fixed(ext.and_then(|e| e.change_percent), 2);

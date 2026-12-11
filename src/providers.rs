@@ -1,6 +1,8 @@
 use crate::instruments::{
-    finite_number, infer_instrument, instrument_key, normalize_instrument, select_search_hits,
-    EastMoneySuggestRow, Instrument, Market, RawInstrument, MAX_SEARCH_RESULTS,
+    finite_number, infer_instrument, instrument_key, is_valid_crypto_symbol, normalize_crypto_code,
+    normalize_instrument, parse_explicit_crypto_pair, same_instrument, search_crypto_catalog,
+    select_search_hits, strip_yahoo_crypto_cmc_suffix, EastMoneySuggestRow, Instrument, Market,
+    RawInstrument, MAX_SEARCH_RESULTS,
 };
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -18,6 +20,7 @@ pub enum ProviderId {
     Eastmoney,
     Tencent,
     Yahoo,
+    Binance,
 }
 
 impl ProviderId {
@@ -26,6 +29,7 @@ impl ProviderId {
             ProviderId::Eastmoney => "eastmoney",
             ProviderId::Tencent => "tencent",
             ProviderId::Yahoo => "yahoo",
+            ProviderId::Binance => "binance",
         }
     }
 
@@ -34,13 +38,15 @@ impl ProviderId {
             ProviderId::Eastmoney => "source_eastmoney",
             ProviderId::Tencent => "source_tencent",
             ProviderId::Yahoo => "source_yahoo",
+            ProviderId::Binance => "source_binance",
         }
     }
 
     pub fn markets(self) -> &'static [Market] {
         match self {
             ProviderId::Eastmoney | ProviderId::Tencent => &[Market::A, Market::Hk, Market::Us],
-            ProviderId::Yahoo => &[Market::Us, Market::Hk, Market::A],
+            ProviderId::Yahoo => &[Market::Us, Market::Hk, Market::A, Market::Crypto],
+            ProviderId::Binance => &[Market::Crypto],
         }
     }
 
@@ -63,7 +69,7 @@ impl ProviderId {
                         }
                     }
                     Market::Hk => format!("116.{}", instrument.code),
-                    Market::Us => String::new(),
+                    Market::Us | Market::Crypto => String::new(),
                 }
             }
             ProviderId::Tencent => match instrument.market {
@@ -80,6 +86,7 @@ impl ProviderId {
                 }
                 Market::Hk => format!("hk{}", instrument.code),
                 Market::Us => format!("us{}", instrument.code),
+                Market::Crypto => String::new(),
             },
             ProviderId::Yahoo => match instrument.market {
                 // Yahoo separates US share classes with a hyphen (e.g. BRK-B).
@@ -99,6 +106,23 @@ impl ProviderId {
                     };
                     format!("{}.{}", instrument.code, suffix)
                 }
+                Market::Crypto => {
+                    if instrument.quote_id.ends_with("-USD") {
+                        instrument.quote_id.clone()
+                    } else {
+                        format!("{}-USD", instrument.code)
+                    }
+                }
+            },
+            ProviderId::Binance => match instrument.market {
+                Market::Crypto => {
+                    if instrument.code.eq_ignore_ascii_case("USDT") {
+                        String::new()
+                    } else {
+                        format!("{}USDT", instrument.code)
+                    }
+                }
+                _ => String::new(),
             },
         }
     }
@@ -113,11 +137,23 @@ impl ProviderId {
                     let prefix = if sym.starts_with("0.") { "sz" } else { "sh" };
                     format!("https://quote.eastmoney.com/{prefix}{}.html", instrument.code)
                 }
+                Market::Crypto => String::new(),
             },
-            ProviderId::Tencent => format!("https://gu.qq.com/{}", self.symbol_for(instrument)),
+            ProviderId::Tencent => {
+                let sym = self.symbol_for(instrument);
+                if sym.is_empty() {
+                    String::new()
+                } else {
+                    format!("https://gu.qq.com/{sym}")
+                }
+            }
             ProviderId::Yahoo => format!(
                 "https://finance.yahoo.com/quote/{}",
                 url_encode(&self.symbol_for(instrument))
+            ),
+            ProviderId::Binance => format!(
+                "https://www.binance.com/en/trade/{}_USDT",
+                url_encode(&instrument.code)
             ),
         }
     }
@@ -127,10 +163,9 @@ pub fn market_provider_order(market: Market) -> &'static [ProviderId] {
     match market {
         Market::A | Market::Hk => &[ProviderId::Eastmoney, ProviderId::Tencent],
         Market::Us => &[ProviderId::Eastmoney, ProviderId::Yahoo, ProviderId::Tencent],
+        Market::Crypto => &[ProviderId::Binance, ProviderId::Yahoo],
     }
 }
-
-pub const SEARCH_PROVIDER_ORDER: &[ProviderId] = &[ProviderId::Eastmoney, ProviderId::Yahoo];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExtendedSession {
@@ -239,7 +274,7 @@ pub fn quote_cache_key(provider_id: ProviderId, symbol: &str) -> String {
 pub fn currency_for_market(market: Market) -> &'static str {
     match market {
         Market::Hk => "HKD",
-        Market::Us => "USD",
+        Market::Us | Market::Crypto => "USD",
         Market::A => "CNY",
     }
 }
@@ -621,11 +656,12 @@ pub fn parse_yahoo_chart(
     let price = finite_number(&meta["regularMarketPrice"])
         .filter(|p| *p > 0.0)
         .ok_or_else(|| "yahoo price missing".to_string())?;
+    let is_crypto = meta["instrumentType"].as_str() == Some("CRYPTOCURRENCY");
     let prev_close = finite_number(&meta["chartPreviousClose"])
         .or_else(|| finite_number(&meta["previousClose"]));
-    let change = finite_number(&meta["regularMarketChange"]).or_else(|| {
-        prev_close.filter(|p| *p > 0.0).map(|p| price - p)
-    });
+    let change = finite_number(&meta["regularMarketChange"])
+        .or_else(|| if is_crypto { finite_number(&meta["fulldayChange"]) } else { None })
+        .or_else(|| prev_close.filter(|p| *p > 0.0).map(|p| price - p));
     let meta_sym = meta["symbol"].as_str().unwrap_or(requested_symbol);
     let symbol = if requested_symbol.is_empty() {
         meta_sym.to_string()
@@ -633,16 +669,24 @@ pub fn parse_yahoo_chart(
         requested_symbol.to_string()
     };
     let code = meta_sym.split('.').next().unwrap_or(meta_sym).to_string();
-    let name = meta["shortName"]
+    let raw_name = meta["shortName"]
         .as_str()
         .or_else(|| meta["longName"].as_str())
         .or_else(|| meta["symbol"].as_str())
-        .unwrap_or(&code)
-        .to_string();
+        .unwrap_or(&code);
+    let name = if is_crypto {
+        raw_name
+            .strip_suffix(" USD")
+            .filter(|s| !s.is_empty())
+            .unwrap_or(raw_name)
+            .to_string()
+    } else {
+        raw_name.to_string()
+    };
     Ok(Quote {
         provider_id: ProviderId::Yahoo,
         symbol,
-        market: Market::Us,
+        market: if is_crypto { Market::Crypto } else { Market::Us },
         quote_id: String::new(),
         code,
         name,
@@ -658,18 +702,75 @@ pub fn parse_yahoo_chart(
     })
 }
 
+pub fn parse_binance_ticker(payload: &str) -> Result<Quote, String> {
+    let body: serde_json::Value =
+        serde_json::from_str(payload).map_err(|e| format!("binance json: {e}"))?;
+    let price = finite_number(&body["lastPrice"])
+        .filter(|p| *p > 0.0)
+        .ok_or_else(|| "binance price missing".to_string())?;
+    let symbol = body["symbol"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "binance symbol missing".to_string())?;
+    let code = symbol.strip_suffix("USDT").unwrap_or(symbol).to_string();
+    let time = finite_number(&body["closeTime"])
+        .map(|v| (v.max(0.0) as u64) / 1000)
+        .unwrap_or(0);
+    Ok(Quote {
+        provider_id: ProviderId::Binance,
+        symbol: symbol.to_string(),
+        market: Market::Crypto,
+        quote_id: String::new(),
+        code,
+        name: String::new(),
+        price,
+        change: finite_number(&body["priceChange"]),
+        change_percent: finite_number(&body["priceChangePercent"]),
+        currency: "USD".to_string(),
+        time,
+        page_url: String::new(),
+        extended: None,
+    })
+}
+
 fn yahoo_search_hit(hit: &serde_json::Value) -> Option<RawInstrument> {
     let quote_type = hit["quoteType"].as_str().unwrap_or("");
-    if !quote_type.is_empty() && quote_type != "EQUITY" {
-        return None;
-    }
     let symbol = hit["symbol"].as_str().unwrap_or("").to_ascii_uppercase();
-    let name = hit["shortname"]
+    let raw_name = hit["shortname"]
         .as_str()
         .or_else(|| hit["longname"].as_str())
         .or_else(|| hit["shortName"].as_str())
-        .unwrap_or(&symbol)
-        .to_string();
+        .unwrap_or(&symbol);
+
+    if quote_type == "CRYPTOCURRENCY" {
+        let raw_base = symbol.strip_suffix("-USD")?;
+        let clean_code = strip_yahoo_crypto_cmc_suffix(raw_base);
+        if !is_valid_crypto_symbol(clean_code) {
+            return None;
+        }
+        let quote_id = if symbol == format!("{clean_code}-USD") {
+            String::new()
+        } else {
+            symbol.clone()
+        };
+        let name = raw_name
+            .strip_suffix(" USD")
+            .filter(|s| !s.is_empty())
+            .unwrap_or(raw_name)
+            .to_string();
+        return Some(RawInstrument {
+            market: "crypto".to_string(),
+            code: serde_json::Value::String(clean_code.to_string()),
+            name,
+            quote_id,
+            ..Default::default()
+        });
+    }
+
+    if !quote_type.is_empty() && quote_type != "EQUITY" {
+        return None;
+    }
+    let name = raw_name.to_string();
     if let Some(code) = symbol.strip_suffix(".SS") {
         return Some(RawInstrument {
             market: "a".to_string(),
@@ -708,49 +809,41 @@ fn yahoo_search_hit(hit: &serde_json::Value) -> Option<RawInstrument> {
     None
 }
 
-fn search_provider(
-    provider: ProviderId,
-    text: &str,
-    markets: &[Market],
-    fetcher: &dyn HttpFetcher,
-) -> Result<Vec<Instrument>, String> {
-    match provider {
-        ProviderId::Eastmoney => {
-            let url = format!(
-                "https://searchadapter.eastmoney.com/api/suggest/get?input={}&type=14&count=30",
-                url_encode(text)
-            );
-            let body = fetcher.get_text(&url)?;
-            let parsed: serde_json::Value =
-                serde_json::from_str(&body).map_err(|e| format!("eastmoney search json: {e}"))?;
-            let rows: Vec<EastMoneySuggestRow> =
-                serde_json::from_value(parsed["QuotationCodeTable"]["Data"].clone())
-                    .unwrap_or_default();
-            Ok(select_search_hits(&rows, text, markets, MAX_SEARCH_RESULTS))
-        }
-        ProviderId::Yahoo => {
-            let url = format!(
-                "https://query1.finance.yahoo.com/v1/finance/search?q={}&quotesCount=10&newsCount=0&enableFuzzyQuery=false",
-                url_encode(text)
-            );
-            let body = fetcher.get_text(&url)?;
-            let parsed: serde_json::Value =
-                serde_json::from_str(&body).map_err(|e| format!("yahoo search json: {e}"))?;
-            let hits = parsed["quotes"]
-                .as_array()
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(yahoo_search_hit)
-                        .filter_map(|r| normalize_instrument(&r))
-                        .filter(|h| markets.contains(&h.market))
-                        .take(MAX_SEARCH_RESULTS)
-                        .collect()
-                })
-                .unwrap_or_default();
-            Ok(hits)
-        }
-        ProviderId::Tencent => Ok(Vec::new()),
-    }
+fn eastmoney_search_url(text: &str) -> String {
+    format!(
+        "https://searchadapter.eastmoney.com/api/suggest/get?input={}&type=14&count=30",
+        url_encode(text)
+    )
+}
+
+fn yahoo_search_url(text: &str) -> String {
+    format!(
+        "https://query1.finance.yahoo.com/v1/finance/search?q={}&quotesCount=10&newsCount=0&enableFuzzyQuery=false",
+        url_encode(text)
+    )
+}
+
+fn parse_eastmoney_search_body(body: &str, text: &str, markets: &[Market]) -> Result<Vec<Instrument>, String> {
+    let parsed: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("eastmoney search json: {e}"))?;
+    let rows: Vec<EastMoneySuggestRow> =
+        serde_json::from_value(parsed["QuotationCodeTable"]["Data"].clone()).unwrap_or_default();
+    Ok(select_search_hits(&rows, text, markets, MAX_SEARCH_RESULTS))
+}
+
+fn parse_yahoo_search_body(body: &str) -> Result<Vec<Instrument>, String> {
+    let parsed: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("yahoo search json: {e}"))?;
+    let hits = parsed["quotes"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(yahoo_search_hit)
+                .filter_map(|r| normalize_instrument(&r))
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(hits)
 }
 
 fn fetch_provider_quotes(
@@ -850,12 +943,70 @@ fn fetch_provider_quotes(
                 Err(first_err.unwrap_or_else(|| "yahoo quote failed".to_string()))
             }
         }
+        ProviderId::Binance => {
+            let urls: Vec<String> = items
+                .iter()
+                .map(|(_, sym)| {
+                    format!(
+                        "https://data-api.binance.vision/api/v3/ticker/24hr?symbol={}",
+                        url_encode(sym)
+                    )
+                })
+                .collect();
+            let responses = fetcher.get_batch_text(&urls);
+            let mut quotes = Vec::new();
+            let mut first_err: Option<String> = None;
+            for ((_, sym), resp) in items.iter().zip(responses) {
+                match resp.and_then(|body| parse_binance_ticker(&body)) {
+                    Ok(mut q) if q.price > 0.0 => {
+                        q.symbol = sym.clone();
+                        quotes.push(q);
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
+            }
+            if !quotes.is_empty() {
+                Ok(quotes)
+            } else {
+                Err(first_err.unwrap_or_else(|| "binance quote failed".to_string()))
+            }
+        }
     }
 }
 
 pub struct SearchOutcome {
     pub provider_id: String,
     pub instruments: Vec<Instrument>,
+}
+
+fn narrow_yahoo_crypto_hits(hits: Vec<Instrument>, query: &str) -> Vec<Instrument> {
+    let mut deduped: Vec<Instrument> = Vec::new();
+    for item in hits {
+        if item.market != Market::Crypto {
+            continue;
+        }
+        if !deduped.iter().any(|existing| same_instrument(existing, &item)) {
+            deduped.push(item);
+        }
+    }
+    let needle = query.trim();
+    let exact: Vec<Instrument> = deduped
+        .iter()
+        .filter(|item| {
+            item.code.eq_ignore_ascii_case(needle) || item.name.eq_ignore_ascii_case(needle)
+        })
+        .cloned()
+        .collect();
+    if !exact.is_empty() {
+        exact
+    } else {
+        deduped
+    }
 }
 
 pub fn search_with_fallback(
@@ -866,56 +1017,258 @@ pub fn search_with_fallback(
     fetcher: &dyn HttpFetcher,
     failures: &mut Vec<String>,
 ) -> Result<SearchOutcome, String> {
+    let trimmed = text.trim();
+    let stock_markets: Vec<Market> = markets
+        .iter()
+        .copied()
+        .filter(|m| *m != Market::Crypto)
+        .collect();
+    let want_crypto = markets.contains(&Market::Crypto);
+    let explicit_crypto = parse_explicit_crypto_pair(trimmed);
+    let (catalog_hits, catalog_exact) = if want_crypto {
+        search_crypto_catalog(trimmed)
+    } else {
+        (Vec::new(), false)
+    };
+
+    let need_eastmoney = !stock_markets.is_empty() && explicit_crypto.is_none();
+    let is_ascii_symbol_like = !trimmed.is_empty()
+        && trimmed.is_ascii()
+        && !trimmed.bytes().all(|b| b.is_ascii_digit());
+    let need_yahoo_for_crypto =
+        want_crypto && is_ascii_symbol_like && explicit_crypto.is_none() && !catalog_exact;
+
+    let lower_query = trimmed.to_ascii_lowercase();
+    let em_cache_key = if need_eastmoney {
+        let stock_key: Vec<&str> = stock_markets.iter().map(|m| m.as_str()).collect();
+        Some(format!(
+            "search:eastmoney:{}:{}",
+            stock_key.join(","),
+            lower_query
+        ))
+    } else {
+        None
+    };
+    let yahoo_cache_key = format!("search:yahoo:all:{lower_query}");
+
+    let mut em_hits: Option<Vec<Instrument>> = em_cache_key
+        .as_deref()
+        .and_then(|k| cache.get_search(k, now_secs));
+    let mut yahoo_all_hits: Option<Vec<Instrument>> = if need_yahoo_for_crypto {
+        cache.get_search(&yahoo_cache_key, now_secs)
+    } else {
+        None
+    };
+
     let mut local_failures = Vec::new();
-    for &provider in SEARCH_PROVIDER_ORDER {
-        let covered: Vec<Market> = markets
-            .iter()
-            .copied()
-            .filter(|m| provider.markets().contains(m))
-            .collect();
-        if covered.is_empty() {
-            continue;
-        }
-        let covered_key: Vec<&str> = covered.iter().map(|m| m.as_str()).collect();
-        let cache_key = format!(
-            "search:{}:{}:{}",
-            provider.as_str(),
-            covered_key.join(","),
-            text.to_ascii_lowercase()
-        );
-        if let Some(cached) = cache.get_search(&cache_key, now_secs) {
-            let filtered: Vec<Instrument> = cached
-                .into_iter()
-                .filter(|item| markets.contains(&item.market))
-                .collect();
-            return Ok(SearchOutcome {
-                provider_id: provider.as_str().to_string(),
-                instruments: filtered,
-            });
-        }
-        match search_provider(provider, text, &covered, fetcher) {
-            Ok(items) => {
-                if items.is_empty() {
-                    continue;
+    let fetch_em = need_eastmoney && em_hits.is_none();
+    let fetch_yahoo_now = need_yahoo_for_crypto && yahoo_all_hits.is_none();
+
+    if fetch_em && fetch_yahoo_now {
+        let urls = vec![eastmoney_search_url(trimmed), yahoo_search_url(trimmed)];
+        let mut resps = fetcher.get_batch_text(&urls).into_iter();
+        if let Some(em_resp) = resps.next() {
+            match em_resp.and_then(|b| parse_eastmoney_search_body(&b, trimmed, &stock_markets)) {
+                Ok(items) => {
+                    if let (Some(k), false) = (em_cache_key.as_ref(), items.is_empty()) {
+                        cache.set_search(k.clone(), items.clone(), now_secs);
+                    }
+                    em_hits = Some(items);
                 }
-                cache.set_search(cache_key, items.clone(), now_secs);
-                return Ok(SearchOutcome {
-                    provider_id: provider.as_str().to_string(),
-                    instruments: items,
-                });
+                Err(err) => {
+                    let msg = format!("eastmoney: {err}");
+                    failures.push(msg.clone());
+                    local_failures.push(msg);
+                }
             }
-            Err(err) => {
-                let msg = format!("{}: {err}", provider.as_str());
-                failures.push(msg.clone());
-                local_failures.push(msg);
+        }
+        if let Some(yh_resp) = resps.next() {
+            match yh_resp.and_then(|b| parse_yahoo_search_body(&b)) {
+                Ok(items) => {
+                    if !items.is_empty() {
+                        cache.set_search(yahoo_cache_key.clone(), items.clone(), now_secs);
+                    }
+                    yahoo_all_hits = Some(items);
+                }
+                Err(err) => {
+                    let msg = format!("yahoo: {err}");
+                    failures.push(msg.clone());
+                    local_failures.push(msg);
+                }
+            }
+        }
+    } else {
+        if fetch_em {
+            match fetcher
+                .get_text(&eastmoney_search_url(trimmed))
+                .and_then(|b| parse_eastmoney_search_body(&b, trimmed, &stock_markets))
+            {
+                Ok(items) => {
+                    if let (Some(k), false) = (em_cache_key.as_ref(), items.is_empty()) {
+                        cache.set_search(k.clone(), items.clone(), now_secs);
+                    }
+                    em_hits = Some(items);
+                }
+                Err(err) => {
+                    let msg = format!("eastmoney: {err}");
+                    failures.push(msg.clone());
+                    local_failures.push(msg);
+                }
+            }
+        }
+        if fetch_yahoo_now {
+            match fetcher
+                .get_text(&yahoo_search_url(trimmed))
+                .and_then(|b| parse_yahoo_search_body(&b))
+            {
+                Ok(items) => {
+                    if !items.is_empty() {
+                        cache.set_search(yahoo_cache_key.clone(), items.clone(), now_secs);
+                    }
+                    yahoo_all_hits = Some(items);
+                }
+                Err(err) => {
+                    let msg = format!("yahoo: {err}");
+                    failures.push(msg.clone());
+                    local_failures.push(msg);
+                }
             }
         }
     }
-    if let Some(inferred) = infer_instrument(text) {
+
+    let mut stock_hits = em_hits.unwrap_or_default();
+    let mut stock_provider = if stock_hits.is_empty() {
+        None
+    } else {
+        Some(ProviderId::Eastmoney.as_str())
+    };
+
+    if stock_hits.is_empty()
+        && !stock_markets.is_empty()
+        && explicit_crypto.is_none()
+        && is_ascii_symbol_like
+    {
+        if yahoo_all_hits.is_none() {
+            if let Some(cached) = cache.get_search(&yahoo_cache_key, now_secs) {
+                yahoo_all_hits = Some(cached);
+            } else {
+                match fetcher
+                    .get_text(&yahoo_search_url(trimmed))
+                    .and_then(|b| parse_yahoo_search_body(&b))
+                {
+                    Ok(items) => {
+                        if !items.is_empty() {
+                            cache.set_search(yahoo_cache_key.clone(), items.clone(), now_secs);
+                        }
+                        yahoo_all_hits = Some(items);
+                    }
+                    Err(err) => {
+                        let msg = format!("yahoo: {err}");
+                        failures.push(msg.clone());
+                        local_failures.push(msg);
+                    }
+                }
+            }
+        }
+        if let Some(ref all) = yahoo_all_hits {
+            let yh_stocks: Vec<Instrument> = all
+                .iter()
+                .filter(|item| stock_markets.contains(&item.market))
+                .cloned()
+                .take(MAX_SEARCH_RESULTS)
+                .collect();
+            if !yh_stocks.is_empty() {
+                stock_hits = yh_stocks;
+                stock_provider = Some(ProviderId::Yahoo.as_str());
+            }
+        }
+    }
+
+    let mut crypto_hits: Vec<Instrument> = Vec::new();
+    let mut crypto_provider: Option<&'static str> = None;
+    if want_crypto {
+        if !catalog_hits.is_empty() {
+            crypto_provider = Some("crypto");
+            for item in &catalog_hits {
+                if !crypto_hits.iter().any(|h| same_instrument(h, item)) {
+                    crypto_hits.push(item.clone());
+                }
+            }
+        }
+        if let Some(all) = yahoo_all_hits {
+            let yh_crypto = narrow_yahoo_crypto_hits(all, trimmed);
+            if !yh_crypto.is_empty() && crypto_provider.is_none() {
+                crypto_provider = Some(ProviderId::Yahoo.as_str());
+            }
+            for item in yh_crypto {
+                if !crypto_hits.iter().any(|h| same_instrument(h, &item)) {
+                    crypto_hits.push(item);
+                }
+            }
+        }
+    }
+
+    let mut merged: Vec<Instrument> = Vec::new();
+    for item in crypto_hits.into_iter().chain(stock_hits) {
+        if !merged.iter().any(|h| same_instrument(h, &item)) {
+            merged.push(item);
+        }
+    }
+
+    if !merged.is_empty() {
+        let mut ranked: Vec<(u8, usize, Instrument)> = merged
+            .into_iter()
+            .enumerate()
+            .map(|(idx, item)| {
+                let exact = item.code.eq_ignore_ascii_case(trimmed)
+                    || item.name.eq_ignore_ascii_case(trimmed)
+                    || (item.market == Market::Crypto
+                        && catalog_exact
+                        && catalog_hits.iter().any(|c| same_instrument(c, &item)));
+                let rank = match (exact, item.market == Market::Crypto) {
+                    (true, true) => 0,
+                    (true, false) => 1,
+                    (false, _) => 2,
+                };
+                (rank, idx, item)
+            })
+            .collect();
+        ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let instruments: Vec<Instrument> = ranked
+            .into_iter()
+            .take(MAX_SEARCH_RESULTS)
+            .map(|(_, _, item)| item)
+            .collect();
+        let provider_id = stock_provider
+            .or(crypto_provider)
+            .unwrap_or("symbol")
+            .to_string();
+        return Ok(SearchOutcome {
+            provider_id,
+            instruments,
+        });
+    }
+
+    if let Some(inferred) = infer_instrument(trimmed) {
         if markets.contains(&inferred.market) {
             return Ok(SearchOutcome {
                 provider_id: "symbol".to_string(),
                 instruments: vec![inferred],
+            });
+        }
+    }
+    if markets == [Market::Crypto] {
+        if let Some(code) = normalize_crypto_code(trimmed) {
+            return Ok(SearchOutcome {
+                provider_id: "symbol".to_string(),
+                instruments: vec![Instrument {
+                    market: Market::Crypto,
+                    code: code.clone(),
+                    name: code,
+                    quote_id: String::new(),
+                    avg_cost: String::new(),
+                    shares: String::new(),
+                }],
             });
         }
     }

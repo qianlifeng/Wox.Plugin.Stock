@@ -1,6 +1,6 @@
 # Stock
 
-Search stocks, check quotes and price charts, and manage your watchlist in Wox. Supports mainland China, Hong Kong, and US markets.
+Search stocks and cryptocurrencies, check quotes and price charts, and manage your watchlist in Wox. Supports mainland China, Hong Kong, US, and cryptocurrency markets.
 
 Runs inside Wox's sandboxed WebAssembly (`wasm32-wasip1`) runtime with zero host filesystem/process access and explicit network/capability permissions.
 
