@@ -82,7 +82,8 @@ impl ProviderId {
                 Market::Us => format!("us{}", instrument.code),
             },
             ProviderId::Yahoo => match instrument.market {
-                Market::Us => instrument.code.clone(),
+                // Yahoo separates US share classes with a hyphen (e.g. BRK-B).
+                Market::Us => instrument.code.replace('.', "-"),
                 Market::Hk => {
                     let num: u64 = instrument.code.parse().unwrap_or(0);
                     format!("{:04}.HK", num)
@@ -139,7 +140,7 @@ pub struct ExtendedSession {
     pub change_percent: Option<f64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Quote {
     pub provider_id: ProviderId,
     pub symbol: String,
@@ -318,13 +319,28 @@ impl HttpFetcher for WoxHttpFetcher<'_> {
     }
 
     fn get_batch_text(&self, urls: &[String]) -> Vec<Result<String, String>> {
+        self.get_batch_text_with_timeout(urls, REQUEST_TIMEOUT_MS)
+    }
+}
+
+impl WoxHttpFetcher<'_> {
+    // Homepage snapshot calls have a shorter deadline than interactive chart requests.
+    pub fn get_batch_text_with_timeout(
+        &self,
+        urls: &[String],
+        timeout_ms: i32,
+    ) -> Vec<Result<String, String>> {
         if urls.is_empty() {
             return Vec::new();
         }
-        let requests: Vec<HttpFetchOption> = urls.iter().map(|u| build_fetch_option(u)).collect();
-        let batch = self
-            .api
-            .http_fetch_batch(self.ctx, HttpFetchBatchOption::new(requests).max_concurrency(12));
+        let requests: Vec<HttpFetchOption> = urls
+            .iter()
+            .map(|u| build_fetch_option(u).timeout_ms(timeout_ms))
+            .collect();
+        let batch = self.api.http_fetch_batch(
+            self.ctx,
+            HttpFetchBatchOption::new(requests).max_concurrency(12),
+        );
         if !batch.success && batch.results.is_empty() {
             return urls.iter().map(|_| Err(batch.err_msg.clone())).collect();
         }

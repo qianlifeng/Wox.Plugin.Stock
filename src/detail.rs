@@ -53,7 +53,7 @@ pub fn valid_period(value: &str) -> bool {
 pub fn period_refinement(platform: &str, default_period: Option<&str>) -> QueryRefinement {
     let default_val = default_period
         .filter(|p| valid_period(p))
-        .unwrap_or(DEFAULT_PERIOD)
+        .unwrap_or(DEFAULT_PERIOD.key)
         .to_string();
     let options = PERIODS
         .iter()

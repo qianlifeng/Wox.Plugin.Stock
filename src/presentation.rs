@@ -432,15 +432,19 @@ pub fn quote_badge_widths(rows: &[Vec<BadgeEntry>]) -> [f64; 5] {
     widths
 }
 
-pub fn logo_icon(instrument: &Instrument) -> Option<WoxImage> {
+pub fn logo_url(instrument: &Instrument) -> Option<String> {
     let sym = ProviderId::Yahoo.symbol_for(instrument);
     if sym.is_empty() {
         return None;
     }
-    Some(WoxImage::url(format!(
+    Some(format!(
         "https://financialmodelingprep.com/image-stock/{}.png",
         url_encode(&sym)
-    )))
+    ))
+}
+
+pub fn logo_icon(instrument: &Instrument) -> Option<WoxImage> {
+    logo_url(instrument).map(WoxImage::url)
 }
 
 pub fn quote_icon(change: Option<f64>) -> WoxImage {

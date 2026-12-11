@@ -9,15 +9,22 @@ pub struct PeriodSpec {
     pub interval: &'static str,
 }
 
-pub const DEFAULT_PERIOD: &str = "year";
+pub const DEFAULT_PERIOD: PeriodSpec = PeriodSpec {
+    key: "year",
+    label: "1Y",
+    range: "1y",
+    interval: "1d",
+};
+
+pub const INTRADAY: PeriodSpec = PeriodSpec {
+    key: "intraday",
+    label: "1D",
+    range: "1d",
+    interval: "5m",
+};
 
 pub const PERIODS: &[PeriodSpec] = &[
-    PeriodSpec {
-        key: "intraday",
-        label: "1D",
-        range: "1d",
-        interval: "5m",
-    },
+    INTRADAY,
     PeriodSpec {
         key: "week",
         label: "1W",
@@ -30,12 +37,7 @@ pub const PERIODS: &[PeriodSpec] = &[
         range: "1mo",
         interval: "1d",
     },
-    PeriodSpec {
-        key: "year",
-        label: "1Y",
-        range: "1y",
-        interval: "1d",
-    },
+    DEFAULT_PERIOD,
     PeriodSpec {
         key: "fiveYears",
         label: "5Y",
@@ -70,19 +72,23 @@ pub fn get_history(
     if symbol.is_empty() {
         return Err("Unsupported chart request".to_string());
     }
-    let url = format!(
-        "https://query1.finance.yahoo.com/v8/finance/chart/{}?range={}&interval={}",
-        url_encode(&symbol),
-        options.range,
-        options.interval
-    );
-    let raw = fetcher.get_text(&url)?;
+    let raw = fetcher.get_text(&history_url(&symbol, options))?;
     let body: serde_json::Value =
         serde_json::from_str(&raw).map_err(|_| "Historical prices unavailable".to_string())?;
-    let result = body["chart"]["result"]
-        .as_array()
-        .and_then(|arr| arr.first())
-        .ok_or_else(|| "Historical prices unavailable".to_string())?;
+    parse_history_series(&body["chart"]["result"][0])
+}
+
+pub fn history_url(symbol: &str, period: PeriodSpec) -> String {
+    format!(
+        "https://query1.finance.yahoo.com/v8/finance/chart/{}?range={}&interval={}",
+        url_encode(symbol),
+        period.range,
+        period.interval
+    )
+}
+
+// Keep timestamps paired with valid closes when the exchange reports gaps in a session.
+pub fn parse_history_series(result: &serde_json::Value) -> Result<HistorySeries, String> {
     let timestamps = result["timestamp"]
         .as_array()
         .ok_or_else(|| "Historical prices unavailable".to_string())?;

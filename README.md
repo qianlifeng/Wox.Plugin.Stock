@@ -10,11 +10,19 @@ Runs inside Wox's sandboxed WebAssembly (`wasm32-wasip1`) runtime with zero host
 
 ## Install
 
-`Require Wox >= v2.5.0`
+`Require Wox >= v2.5.2`
 
 Open Wox and enter `wpm install stock` to install the plugin from the plugin store.
 
+## Homepage widgets
+
+In a Wox build with homepage widgets, open **Settings → Interface → Homepage → Manage widgets** and add **Stock → Watchlist**. The card shows the first 12 stocks in watchlist order and refreshes about once a minute while visible. Select a stock to open its chart, or choose **Open watchlist** to see the full list.
+
+Add **Stock → Stock chart** and enter **Stock codes**, for example `AAPL, 00700, 600519`. Separate codes with commas or spaces. The first four distinct symbols appear in input order, one per page. Scroll over the card or click a page dot to switch stocks. Choose a **Chart period** for each card: 1 day, 1 week, 1 month, 1 year (default), or 5 years. The header shows the latest price and daily change from the previous close for every period. Press Enter on the selected card to open the visible stock’s details for the same period.
+
 ## Build & Package (WASM)
+
+Building this version requires a sibling Wox checkout with the homepage widget Rust SDK at `../Wox/wox.plugin.rust`.
 
 ```sh
 rustup target add wasm32-wasip1

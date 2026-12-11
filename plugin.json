@@ -18,6 +18,49 @@
     "linux",
     "darwin"
   ],
+  "Widgets": [
+    {
+      "Id": "watchlist",
+      "Name": "i18n:setting_watchlist",
+      "Description": "i18n:widget_watchlist_description",
+      "Template": "list",
+      "RefreshIntervalSeconds": 60
+    },
+    {
+      "Id": "stock-chart",
+      "Name": "i18n:widget_stock_chart",
+      "Description": "i18n:widget_stock_chart_description",
+      "Template": "charts",
+      "RefreshIntervalSeconds": 60,
+      "SettingDefinitions": [
+        {
+          "Type": "textbox",
+          "Value": {
+            "Key": "symbol",
+            "Label": "i18n:widget_stock_chart_symbols",
+            "Tooltip": "i18n:widget_stock_chart_symbol_hint",
+            "DefaultValue": "AAPL"
+          }
+        },
+        {
+          "Type": "select",
+          "Value": {
+            "Key": "period",
+            "Label": "i18n:chart_period",
+            "Tooltip": "i18n:widget_stock_chart_period_hint",
+            "DefaultValue": "year",
+            "Options": [
+              { "Label": "i18n:widget_period_intraday", "Value": "intraday" },
+              { "Label": "i18n:widget_period_week", "Value": "week" },
+              { "Label": "i18n:widget_period_month", "Value": "month" },
+              { "Label": "i18n:widget_period_year", "Value": "year" },
+              { "Label": "i18n:widget_period_fiveYears", "Value": "fiveYears" }
+            ]
+          }
+        }
+      ]
+    }
+  ],
   "Lifecycle": {
     "Mode": "scheduled",
     "Reason": "Refresh watchlist stock quotes every minute.",
@@ -281,6 +324,21 @@
       "plugin_name": "Stock",
       "plugin_description": "Look up A-share, Hong Kong, and US quotes. Each market can use a different source.",
       "setting_watchlist": "Watchlist",
+      "widget_watchlist_description": "Prices and daily changes for the first 12 stocks in your watchlist.",
+      "widget_stock_chart": "Stock chart",
+      "widget_stock_chart_description": "Latest price, daily change and price history, one stock per page.",
+      "widget_stock_chart_period_hint": "The chart uses the selected period. The percentage always shows today’s change from the previous close.",
+      "widget_period_intraday": "1 day",
+      "widget_period_week": "1 week",
+      "widget_period_month": "1 month",
+      "widget_period_year": "1 year",
+      "widget_period_fiveYears": "5 years",
+      "widget_stock_chart_symbols": "Stock codes",
+      "widget_stock_chart_symbol_hint": "Separate codes with commas or spaces, e.g. AAPL, 00700, 600519. The first 4 distinct stocks appear in order, one per page.",
+      "widget_stock_chart_enter_code": "Enter a stock code in widget settings",
+      "widget_open_watchlist": "Open watchlist",
+      "widget_view_details": "View details for {stock}",
+      "widget_cached_quote": "Cached",
       "setting_watchlist_tip": "Quotes refresh about once a minute. Each market has its own source order and tries the next source when one fails.\n\nAdd a row here, or use Add to watchlist on a search result:\n1. Code: 600519, 00700, or AAPL\n2. Market: A-share, Hong Kong, or US\n3. Name is optional. Quote ID is filled in when the source provides one.\nAverage cost per share and shares held are optional. You can also change these in Edit position on a watchlist result.",
       "column_name": "Name",
       "column_code": "Code",
@@ -350,6 +408,21 @@
       "plugin_name": "股票",
       "plugin_description": "查询 A 股、港股和美股报价。每个市场可以换自己的数据源。",
       "setting_watchlist": "自选股",
+      "widget_watchlist_description": "查看自选列表中前 12 只股票的价格和当日涨跌幅。",
+      "widget_stock_chart": "个股走势",
+      "widget_stock_chart_description": "每页显示一只股票的最新价、当日涨跌幅和历史走势。",
+      "widget_stock_chart_period_hint": "周期只影响曲线，右上角始终显示相对昨收的当日涨跌幅。",
+      "widget_period_intraday": "1 天",
+      "widget_period_week": "1 周",
+      "widget_period_month": "1 个月",
+      "widget_period_year": "1 年",
+      "widget_period_fiveYears": "5 年",
+      "widget_stock_chart_symbols": "股票代码",
+      "widget_stock_chart_symbol_hint": "用逗号或空格分隔，例如 AAPL、00700、600519。按输入顺序显示前 4 个不同标的，每页一个。",
+      "widget_stock_chart_enter_code": "请在卡片设置中输入股票代码",
+      "widget_open_watchlist": "打开自选股",
+      "widget_view_details": "查看 {stock} 的行情详情",
+      "widget_cached_quote": "缓存",
       "setting_watchlist_tip": "报价大约每分钟刷新一次。每个市场有自己的数据源顺序，某个源失败时会尝试下一个。\n\n可以在这里添加，也可以在搜索结果里加入自选：\n1. 代码：600519、00700 或 AAPL\n2. 市场：A股、港股或美股\n3. 名称可以不填。行情 ID 能自动补上时会写上。\n每股平均成本和持股数量可留空，也可以在自选股的操作菜单中选择「编辑持仓」。",
       "column_name": "名称",
       "column_code": "代码",

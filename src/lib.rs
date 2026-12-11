@@ -4,6 +4,7 @@ mod instruments;
 mod presentation;
 mod providers;
 mod tools;
+mod widget;
 
 use crate::detail::{create_detail_result, period_refinement, valid_period};
 use crate::instruments::{
@@ -74,6 +75,7 @@ impl Default for SharedState {
 }
 
 pub struct StockPlugin {
+    background_allowed: bool,
     state: Arc<Mutex<SharedState>>,
     cache: Arc<Mutex<TtlCache>>,
     logo_cache: Arc<Mutex<HashMap<String, WoxImage>>>,
@@ -82,6 +84,7 @@ pub struct StockPlugin {
 impl Default for StockPlugin {
     fn default() -> Self {
         Self {
+            background_allowed: false,
             state: Arc::new(Mutex::new(SharedState::default())),
             cache: Arc::new(Mutex::new(TtlCache::new(QUOTE_TTL_SECS))),
             logo_cache: Arc::new(Mutex::new(HashMap::new())),
@@ -228,6 +231,29 @@ fn build_sort_refinement(
         .with_persist(false)
 }
 
+// Carry the resolved instrument so identical codes in different markets open the correct chart.
+fn detail_query(instrument: &Instrument, return_query: &str) -> PlainQuery {
+    let trigger = if return_query
+        .split_whitespace()
+        .next()
+        .is_some_and(|s| s.eq_ignore_ascii_case("gp"))
+    {
+        "gp"
+    } else {
+        "stock"
+    };
+    let text = format!("{trigger} detail {}", instrument.code);
+    let data = HashMap::from([
+        (
+            "stockDetail".into(),
+            serde_json::to_string(instrument).unwrap_or_default(),
+        ),
+        ("stockQuery".into(), text.clone()),
+        ("stockReturnQuery".into(), return_query.into()),
+    ]);
+    PlainQuery::input(text).with_context_data(data)
+}
+
 fn build_quote_result(
     ctx: &Context,
     api: &WoxApi,
@@ -277,25 +303,7 @@ fn build_quote_result(
     let detail_ctx_data = ctx_data.clone();
     actions.push(
         api.action(ctx, "i18n:action_detail", move |act_ctx, wox_api, _| {
-            let trigger = if detail_raw_query.to_ascii_lowercase().starts_with("gp ")
-                || detail_raw_query.eq_ignore_ascii_case("gp")
-            {
-                "gp"
-            } else {
-                "stock"
-            };
-            let detail_query = format!("{trigger} detail {}", detail_inst.code);
-            let mut next_ctx = HashMap::new();
-            next_ctx.insert(
-                "stockDetail".to_string(),
-                serde_json::to_string(&detail_inst).unwrap_or_default(),
-            );
-            next_ctx.insert("stockQuery".to_string(), detail_query.clone());
-            next_ctx.insert("stockReturnQuery".to_string(), detail_raw_query.clone());
-            wox_api.change_query(
-                act_ctx,
-                PlainQuery::input(detail_query).with_context_data(next_ctx),
-            );
+            wox_api.change_query(act_ctx, detail_query(&detail_inst, &detail_raw_query));
         })
         .with_default(true)
         .with_prevent_hide(true)
@@ -892,6 +900,7 @@ fn cached_quote_for(
 
 impl WoxPlugin for StockPlugin {
     fn init(&mut self, ctx: &Context, api: &WoxApi, params: InitParams) -> PluginResult<()> {
+        self.background_allowed = params.background_allowed;
         let raw_wl = api.get_setting(ctx, SETTING_WATCHLIST);
         let watchlist = normalize_watchlist(&raw_wl);
         if let Ok(mut guard) = self.state.lock() {
@@ -1234,6 +1243,32 @@ impl WoxPlugin for StockPlugin {
         );
 
         Ok(QueryResponse::from_results(results).with_refinements(vec![refinement]))
+    }
+
+    fn get_widget_snapshots(
+        &mut self,
+        ctx: &Context,
+        api: &WoxApi,
+        option: wox_plugin::GetWidgetSnapshotsOption,
+    ) -> PluginResult<wox_plugin::GetWidgetSnapshotsResult> {
+        widget::snapshots(self, ctx, api, option)
+    }
+
+    fn run_widget_action(
+        &mut self,
+        ctx: &Context,
+        api: &WoxApi,
+        option: wox_plugin::RunWidgetActionOption,
+    ) -> PluginResult<wox_plugin::RunWidgetActionResult> {
+        let query = {
+            let state = self.state.lock().map_err(|e| e.to_string())?;
+            widget::action_query(&state.watchlist, &option)
+        };
+        let success = query.is_some();
+        if let Some(query) = query {
+            api.change_query(ctx, query);
+        }
+        Ok(wox_plugin::RunWidgetActionResult { success })
     }
 
     fn on_scheduled(&mut self, ctx: &Context, api: &WoxApi, handler: &str) -> PluginResult<()> {
