@@ -204,7 +204,6 @@ pub fn normalize_watchlist(raw: &str) -> Vec<Instrument> {
 
 pub struct AddWatchResult {
     pub list: Vec<Instrument>,
-    pub item: Option<Instrument>,
     pub added: bool,
     pub reason: &'static str,
 }
@@ -214,7 +213,6 @@ pub fn add_watch_item(list: &[Instrument], raw: &RawInstrument) -> AddWatchResul
     let Some(item) = normalize_instrument(raw) else {
         return AddWatchResult {
             list: next,
-            item: None,
             added: false,
             reason: "invalid",
         };
@@ -222,7 +220,6 @@ pub fn add_watch_item(list: &[Instrument], raw: &RawInstrument) -> AddWatchResul
     if next.iter().any(|row| same_instrument(row, &item)) {
         return AddWatchResult {
             list: next,
-            item: Some(item),
             added: false,
             reason: "exists",
         };
@@ -230,15 +227,13 @@ pub fn add_watch_item(list: &[Instrument], raw: &RawInstrument) -> AddWatchResul
     if next.len() >= MAX_WATCHLIST {
         return AddWatchResult {
             list: next,
-            item: Some(item),
             added: false,
             reason: "full",
         };
     }
-    next.push(item.clone());
+    next.push(item);
     AddWatchResult {
         list: next,
-        item: Some(item),
         added: true,
         reason: "added",
     }

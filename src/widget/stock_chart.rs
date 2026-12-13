@@ -257,6 +257,7 @@ mod tests {
             instance_id: id.into(),
             widget_id: ID.into(),
             settings: HashMap::from([("symbol".into(), code.into())]),
+            ..Default::default()
         }
     }
 

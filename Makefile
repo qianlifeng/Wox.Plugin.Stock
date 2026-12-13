@@ -1,5 +1,7 @@
 .PHONY: help clean test build package
 
+CARGO_HOME ?= $(HOME)/.cargo
+CARGO ?= $(or $(wildcard $(CARGO_HOME)/bin/cargo),cargo)
 PLUGIN_NAME := stock
 WASM_TARGET := wasm32-wasip1
 WASM_OUT := target/$(WASM_TARGET)/release/wox_plugin_stock.wasm
@@ -16,10 +18,10 @@ clean:
 	rm -rf $(DIST_DIR) target wox.plugin.$(PLUGIN_NAME).wox
 
 test:
-	cargo test
+	"$(CARGO)" test
 
 build:
-	cargo build --target $(WASM_TARGET) --release
+	"$(CARGO)" build --target $(WASM_TARGET) --release
 	rm -rf $(DIST_DIR)
 	mkdir -p $(DIST_DIR)/images
 	cp $(WASM_OUT) $(DIST_DIR)/wox_plugin_stock.wasm
