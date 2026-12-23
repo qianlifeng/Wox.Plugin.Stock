@@ -24,7 +24,26 @@
       "Name": "i18n:setting_watchlist",
       "Description": "i18n:widget_watchlist_description",
       "Template": "list",
-      "RefreshIntervalSeconds": 60
+      "RefreshIntervalSeconds": 60,
+      "SettingDefinitions": [
+        {
+          "Type": "select",
+          "Value": {
+            "Key": "sort",
+            "Label": "i18n:sort",
+            "DefaultValue": "default",
+            "Options": [
+              { "Label": "i18n:widget_watchlist_order", "Value": "default" },
+              { "Label": "i18n:sort_desc", "Value": "desc" },
+              { "Label": "i18n:sort_asc", "Value": "asc" },
+              { "Label": "i18n:sort_profit_desc", "Value": "profit_desc" },
+              { "Label": "i18n:sort_profit_asc", "Value": "profit_asc" },
+              { "Label": "i18n:sort_return_desc", "Value": "return_desc" },
+              { "Label": "i18n:sort_return_asc", "Value": "return_asc" }
+            ]
+          }
+        }
+      ]
     },
     {
       "Id": "stock-chart",
@@ -329,7 +348,7 @@
       "plugin_name": "Stock",
       "plugin_description": "Look up A-share, Hong Kong, US, and crypto quotes. Each market can use a different source.",
       "setting_watchlist": "Watchlist",
-      "widget_watchlist_description": "Prices and daily changes for the first 12 stocks in your watchlist.",
+      "widget_watchlist_description": "Prices and daily changes for all stocks in your watchlist.",
       "widget_stock_chart": "Stock chart",
       "widget_stock_chart_description": "Latest price, daily change and price history, one stock per page.",
       "widget_stock_chart_period_hint": "The chart uses the selected period. The percentage always shows today’s change from the previous close.",
@@ -339,7 +358,7 @@
       "widget_period_year": "1 year",
       "widget_period_fiveYears": "5 years",
       "widget_stock_chart_symbols": "Stock codes",
-      "widget_stock_chart_symbol_hint": "Separate codes with commas or spaces, e.g. AAPL, 00700, 600519. The first 4 distinct stocks appear in order, one per page.",
+      "widget_stock_chart_symbol_hint": "Separate codes with commas or spaces, e.g. AAPL, 00700, 600519. Distinct stocks appear in order, one per page.",
       "widget_stock_chart_enter_code": "Enter a stock code in widget settings",
       "widget_open_watchlist": "Open watchlist",
       "widget_view_details": "View details for {stock}",
@@ -350,6 +369,7 @@
       "column_market": "Market",
       "column_quote_id": "Quote ID",
       "column_quote_id_tip": "Source id such as 1.600519 or 105.AAPL. Leave blank for a US ticker and the plugin will use a source that accepts the code.",
+      "widget_watchlist_order": "Watchlist order",
       "sort": "Sort",
       "sort_default": "Default",
       "sort_desc": "Gainers",
@@ -415,7 +435,7 @@
       "plugin_name": "股票",
       "plugin_description": "查询 A 股、港股、美股和加密货币报价。每个市场可以换自己的数据源。",
       "setting_watchlist": "自选股",
-      "widget_watchlist_description": "查看自选列表中前 12 只股票的价格和当日涨跌幅。",
+      "widget_watchlist_description": "查看自选列表中所有股票的价格和当日涨跌幅。",
       "widget_stock_chart": "个股走势",
       "widget_stock_chart_description": "每页显示一只股票的最新价、当日涨跌幅和历史走势。",
       "widget_stock_chart_period_hint": "周期只影响曲线，右上角始终显示相对昨收的当日涨跌幅。",
@@ -425,7 +445,7 @@
       "widget_period_year": "1 年",
       "widget_period_fiveYears": "5 年",
       "widget_stock_chart_symbols": "股票代码",
-      "widget_stock_chart_symbol_hint": "用逗号或空格分隔，例如 AAPL、00700、600519。按输入顺序显示前 4 个不同标的，每页一个。",
+      "widget_stock_chart_symbol_hint": "用逗号或空格分隔，例如 AAPL、00700、600519。按输入顺序显示去重后的标的，每页一个。",
       "widget_stock_chart_enter_code": "请在卡片设置中输入股票代码",
       "widget_open_watchlist": "打开自选股",
       "widget_view_details": "查看 {stock} 的行情详情",
@@ -436,6 +456,7 @@
       "column_market": "市场",
       "column_quote_id": "行情 ID",
       "column_quote_id_tip": "数据源编号，例如 1.600519 或 105.AAPL。美股只填代码时可以留空，插件会改用接受代码的源。",
+      "widget_watchlist_order": "收藏顺序",
       "sort": "排序",
       "sort_default": "默认",
       "sort_desc": "涨幅",

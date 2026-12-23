@@ -7,8 +7,8 @@ pub const PLUGIN_ICON_SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' width
 pub const DOWN_ICON_SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' width='48' height='48' viewBox='0 0 48 48'><rect width='48' height='48' rx='14' fill='#1a4a5c'/><path d='M15 10v24M24 12v26M33 16v20' fill='none' stroke='#cbd5e1' stroke-width='2' stroke-linecap='round'/><rect x='11.5' y='14' width='7' height='13' rx='1.5' fill='#fda4af'/><rect x='20.5' y='18' width='7' height='11' rx='1.5' fill='#fb7185'/><rect x='29.5' y='22' width='7' height='9' rx='1.5' fill='#e11d48'/></svg>";
 pub const FLAT_ICON_SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' width='48' height='48' viewBox='0 0 48 48'><rect width='48' height='48' rx='14' fill='#1a4a5c'/><path d='M15 14v22M24 12v24M33 14v22' fill='none' stroke='#cbd5e1' stroke-width='2' stroke-linecap='round'/><rect x='11.5' y='18' width='7' height='11' rx='1.5' fill='#94a3b8'/><rect x='20.5' y='16' width='7' height='12' rx='1.5' fill='#cbd5e1'/><rect x='29.5' y='18' width='7' height='11' rx='1.5' fill='#94a3b8'/></svg>";
 
-const PRE_ICON_PATH: &str = "M6 2 4 4h4zm-.5 3.5V7h1V5.5zM2.818 6.611l-.707.707 1.06 1.061.708-.707zm6.364 0-1.06 1.061.706.707 1.06-1.06zM6 8.001a2.51 2.51 0 0 0-2.45 2H1v1h10v-1H8.45A2.51 2.51 0 0 0 6 8";
-const POST_ICON_PATH: &str = "M8.2 1.8a4.8 4.8 0 1 0 3.6 8.1A3.8 3.8 0 0 1 8.2 1.8z";
+pub(crate) const PRE_ICON_PATH: &str = "M6 2 4 4h4zm-.5 3.5V7h1V5.5zM2.818 6.611l-.707.707 1.06 1.061.708-.707zm6.364 0-1.06 1.061.706.707 1.06-1.06zM6 8.001a2.51 2.51 0 0 0-2.45 2H1v1h10v-1H8.45A2.51 2.51 0 0 0 6 8";
+pub(crate) const POST_ICON_PATH: &str = "M8.2 1.8a4.8 4.8 0 1 0 3.6 8.1A3.8 3.8 0 0 1 8.2 1.8z";
 
 pub fn action_copy_icon() -> WoxImage {
     WoxImage::svg("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"var(--wox-theme-icon-color)\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><rect x=\"8\" y=\"8\" width=\"12\" height=\"12\" rx=\"2\"/><path d=\"M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2\"/></svg>")

@@ -15,7 +15,6 @@ use wox_plugin::{
 
 pub(super) const ID: &str = "stock-chart";
 
-// The host displays up to four pages per card. Deduplicate normalized codes before applying the limit.
 fn configured_stocks(settings: &HashMap<String, String>) -> Vec<Instrument> {
     let mut seen = HashSet::new();
     settings
@@ -26,7 +25,6 @@ fn configured_stocks(settings: &HashMap<String, String>) -> Vec<Instrument> {
         })
         .filter_map(infer_instrument)
         .filter(|stock| seen.insert(stock.code.clone()))
-        .take(4)
         .collect()
 }
 
@@ -372,7 +370,7 @@ mod tests {
         let mut cards = snapshots(
             std::slice::from_ref(&req),
             |urls| {
-                assert_eq!(urls.len(), 8);
+                assert_eq!(urls.len(), 10);
                 urls.iter().map(|url| {
                     let price = if url.contains("TSLA?") { 20 } else if url.contains("AAPL?") { 30 }
                         else if url.contains("600519.SS?") { 40 } else { return Err("offline".into()); };
@@ -390,6 +388,7 @@ mod tests {
             ("00700", "quote_unavailable"),
             ("AAPL", "$30.00"),
             ("600519", "¥40.00"),
+            ("MSFT", "quote_unavailable"),
         ]
         .iter()
         .enumerate()
@@ -421,7 +420,7 @@ mod tests {
             .ends_with("/AAPL.png"));
         assert!(action_query(&RunWidgetActionOption {
             settings: req.settings,
-            action_id: "detail/MSFT".into(),
+            action_id: "detail/NVDA".into(),
             ..Default::default()
         })
         .is_none());
