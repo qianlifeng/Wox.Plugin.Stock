@@ -169,6 +169,7 @@ fn load_labels(ctx: &Context, api: &WoxApi, state: &Arc<Mutex<SharedState>>) -> 
     .collect();
     for k in POSITION_SORT_KEYS {
         keys.push(format!("sort_{k}"));
+        keys.push(format!("sort_{k}_short"));
     }
     let mut out = HashMap::with_capacity(keys.len());
     for key in keys {
@@ -224,7 +225,11 @@ fn build_sort_refinement(
     ];
     if watchlist_mode {
         for key in POSITION_SORT_KEYS {
-            options.push(QueryRefinementOption::new(*key, label(&format!("sort_{key}"))));
+            // Retain the full settings label as a search alias for the compact picker.
+            options.push(
+                QueryRefinementOption::new(*key, label(&format!("sort_{key}_short")))
+                    .with_keywords(vec![label(&format!("sort_{key}"))]),
+            );
         }
     }
     QueryRefinement::single_select("sort", label("sort"), options)
@@ -512,10 +517,13 @@ fn build_quote_result(
     let badges = quote_badges(watched, quote, labels);
     let computed_widths = quote_badge_widths(std::slice::from_ref(&badges));
     let col_widths = widths.unwrap_or(&computed_widths);
+    // Five aligned badges can scroll the leading digits of the holding out of view.
+    // Use the same column layout across all rows, including missing session quotes.
+    let inline_position = col_widths.iter().all(|width| *width > 0.0);
     let mut tails = Vec::new();
     if let Some(first_visible) = badges.iter().position(|b| !b.text.is_empty()) {
         for (idx, badge) in badges.iter().enumerate() {
-            if idx < first_visible || col_widths[idx] <= 0.0 {
+            if (idx == 0 && inline_position) || idx < first_visible || col_widths[idx] <= 0.0 {
                 continue;
             }
             let session = if badge.text.is_empty() {
@@ -523,7 +531,13 @@ fn build_quote_result(
             } else {
                 badge.session.as_deref()
             };
-            let svg = badge_svg(&badge.text, badge.change, col_widths[idx], tail_color, session);
+            let svg = badge_svg(
+                &badge.text,
+                badge.change,
+                col_widths[idx],
+                tail_color,
+                session,
+            );
             tails.push(
                 QueryResultTail::image(WoxImage::svg(svg.markup))
                     .with_size(svg.width, svg.height)
@@ -547,6 +561,7 @@ fn build_quote_result(
     };
     let subtitle = [
         instrument.code.as_str(),
+        if inline_position { &badges[0].text } else { "" },
         market_label,
         if source_label.is_empty() {
             fallback_sub
@@ -1483,6 +1498,29 @@ mod tests {
     }
 
     #[test]
+    fn compact_position_sort_preserves_values_and_search_terms() {
+        let manifest: serde_json::Value =
+            serde_json::from_str(include_str!("../plugin.json")).unwrap();
+        for locale in ["en_US", "zh_CN"] {
+            let labels: HashMap<String, String> =
+                serde_json::from_value(manifest["I18n"][locale].clone()).unwrap();
+            let sort = build_sort_refinement("darwin", &labels, true);
+            assert_eq!(sort.hotkey, "cmd+s");
+            assert_eq!(sort.options.len(), 7);
+            for (option, key) in sort.options[3..].iter().zip(POSITION_SORT_KEYS) {
+                assert_eq!(option.value, *key);
+                assert!(option
+                    .title
+                    .ends_with(if key.ends_with("_asc") { '↑' } else { '↓' }));
+                assert_eq!(option.keywords, [labels[&format!("sort_{key}")].clone()]);
+            }
+            let search = build_sort_refinement("windows", &labels, false);
+            assert_eq!(search.options.len(), 3);
+            assert_eq!(search.hotkey, "ctrl+s");
+        }
+    }
+
+    #[test]
     fn instrument_normalization_and_search_hits() {
         assert_eq!(infer_instrument("600519").unwrap().quote_id, "1.600519");
         assert_eq!(infer_instrument("300750").unwrap().quote_id, "0.300750");
@@ -1568,6 +1606,31 @@ mod tests {
         assert!(badges[1].text.contains("+¥15,000.00 (+10.00%)"));
         let svg = badge_svg(&badges[3].text, badges[3].change, 64.0, "#E5E7EB", None);
         assert!(svg.markup.contains("#027A48"));
+
+        let render = |widths| {
+            build_quote_result(
+                &Context::new("s", "q"),
+                &WoxApi,
+                &Arc::new(Mutex::new(SharedState::default())),
+                &Arc::new(Mutex::new(TtlCache::new(60))),
+                &inst,
+                Some(q),
+                std::slice::from_ref(&inst),
+                "darwin",
+                "#E5E7EB",
+                &labels,
+                0,
+                "stock",
+                widths,
+                1743492700,
+            )
+        };
+        let normal = render(None);
+        assert!(!normal.sub_title.contains("100@"));
+        let dense = render(Some(&[91.0, 169.0, 67.0, 56.0, 96.0]));
+        assert!(dense.sub_title.starts_with("600519 · 100@¥1500 · "));
+        assert_eq!(dense.tails.len(), 4);
+        assert_eq!(dense.identity_key, normal.identity_key);
 
         let tree = build_detail_tree(
             &inst,
