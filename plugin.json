@@ -12,7 +12,7 @@
   "Runtime": "WASM",
   "Website": "https://github.com/qianlifeng/Wox.Plugin.Stock",
   "Entry": "wox_plugin_stock.wasm",
-  "Icon": "relative:images/app.png",
+  "Icon": "relative:images/app.svg",
   "SupportedOS": [
     "windows",
     "linux",
