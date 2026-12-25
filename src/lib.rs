@@ -12,10 +12,11 @@ use crate::instruments::{
     remove_watch_item, same_instrument, Instrument, RawInstrument, MARKETS,
 };
 use crate::presentation::{
-    action_add_icon, action_copy_icon, action_delete_icon, action_open_icon, badge_svg,
-    context_data, format_price, format_relative_time, is_position_sort, logo_icon,
-    order_quote_rows, primary_hotkey, query_text, quote_badge_widths, quote_badges, quote_icon,
-    selected_sort, POSITION_SORT_KEYS, SORT_CHANGE_ASC, SORT_CHANGE_DESC, SORT_DEFAULT,
+    action_add_icon, action_code_icon, action_detail_icon, action_open_icon, action_position_icon,
+    action_price_icon, action_remove_icon, badge_svg, context_data, format_price,
+    format_relative_time, is_position_sort, logo_icon, order_quote_rows, primary_hotkey,
+    query_text, quote_badge_widths, quote_badges, quote_icon, selected_sort, POSITION_SORT_KEYS,
+    SORT_CHANGE_ASC, SORT_CHANGE_DESC, SORT_DEFAULT,
 };
 use crate::providers::{
     currency_for_market, market_provider_order, quotes_with_fallback, search_with_fallback, Quote,
@@ -312,6 +313,7 @@ fn build_quote_result(
         api.action(ctx, "i18n:action_detail", move |act_ctx, wox_api, _| {
             wox_api.change_query(act_ctx, detail_query(&detail_inst, &detail_raw_query));
         })
+        .with_icon(action_detail_icon())
         .with_default(true)
         .with_prevent_hide(true)
         .with_context_data(detail_ctx_data),
@@ -383,6 +385,7 @@ fn build_quote_result(
                     update_visible_result(act_ctx, wox_api, &state_pos, &cache_pos, &pos_inst);
                 }
             })
+            .with_icon(action_position_icon())
             .with_prevent_hide(true)
             .with_context_data(context_data(&watched_inst))
             .with_form(form),
@@ -414,7 +417,7 @@ fn build_quote_result(
                     update_visible_result(act_ctx, wox_api, &state_rm, &cache_rm, &rm_inst);
                 }
             })
-            .with_icon(action_delete_icon())
+            .with_icon(action_remove_icon())
             .with_prevent_hide(true)
             .with_context_data(ctx_data.clone()),
         );
@@ -469,7 +472,7 @@ fn build_quote_result(
                 let msg = translate_key(act_ctx, wox_api, "notify_copied", &fallback);
                 wox_api.show_toast_msg(act_ctx, ShowToastMsgOption::new(msg));
             })
-            .with_icon(action_copy_icon())
+            .with_icon(action_price_icon())
             .with_hotkey(primary_hotkey(platform, "enter"))
             .with_context_data(ctx_data.clone()),
         );
@@ -483,7 +486,7 @@ fn build_quote_result(
             let msg = translate_key(act_ctx, wox_api, "notify_copied", &fallback);
             wox_api.show_toast_msg(act_ctx, ShowToastMsgOption::new(msg));
         })
-        .with_icon(action_copy_icon())
+        .with_icon(action_code_icon())
         .with_context_data(ctx_data.clone()),
     );
 

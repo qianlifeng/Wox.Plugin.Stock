@@ -741,6 +741,7 @@ pub fn create_detail_result(
             }
             wox_api.change_query(event_ctx, PlainQuery::input(return_query.clone()));
         })
+        .with_icon(crate::presentation::action_back_icon())
         .with_default(true)
         .with_prevent_hide(true);
 

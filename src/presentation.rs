@@ -10,20 +10,52 @@ pub const FLAT_ICON_SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' width='
 pub(crate) const PRE_ICON_PATH: &str = "M6 2 4 4h4zm-.5 3.5V7h1V5.5zM2.818 6.611l-.707.707 1.06 1.061.708-.707zm6.364 0-1.06 1.061.706.707 1.06-1.06zM6 8.001a2.51 2.51 0 0 0-2.45 2H1v1h10v-1H8.45A2.51 2.51 0 0 0 6 8";
 pub(crate) const POST_ICON_PATH: &str = "M8.2 1.8a4.8 4.8 0 1 0 3.6 8.1A3.8 3.8 0 0 1 8.2 1.8z";
 
-pub fn action_copy_icon() -> WoxImage {
-    WoxImage::svg("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"var(--wox-theme-icon-color)\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><rect x=\"8\" y=\"8\" width=\"12\" height=\"12\" rx=\"2\"/><path d=\"M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2\"/></svg>")
+pub fn action_price_icon() -> WoxImage {
+    WoxImage::svg(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="var(--wox-theme-icon-color)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 7c-1-3-10-3-10 1 0 5 10 3 10 8 0 4-9 4-10 1M12 3v18"/></svg>"#,
+    )
+}
+
+pub fn action_code_icon() -> WoxImage {
+    WoxImage::svg(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="var(--wox-theme-icon-color)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 4 7 20M17 4l-3 16M4 9h16M3 15h16"/></svg>"#,
+    )
 }
 
 pub fn action_open_icon() -> WoxImage {
-    WoxImage::svg("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"var(--wox-theme-icon-color)\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M14 5h5v5M19 5l-9 9\"/><path d=\"M13 7H6a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h9a2 2 0 0 0 2-2v-7\"/></svg>")
+    WoxImage::svg(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="var(--wox-theme-icon-color)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 5h5v5M19 5l-9 9"/><path d="M13 7H6a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h9a2 2 0 0 0 2-2v-7"/></svg>"#,
+    )
 }
 
 pub fn action_add_icon() -> WoxImage {
-    WoxImage::svg("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"var(--wox-theme-icon-color)\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M12 5v14M5 12h14\"/></svg>")
+    WoxImage::svg(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="var(--wox-theme-icon-color)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg>"#,
+    )
 }
 
-pub fn action_delete_icon() -> WoxImage {
-    WoxImage::svg("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"var(--wox-theme-icon-color)\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3\"/></svg>")
+pub fn action_remove_icon() -> WoxImage {
+    WoxImage::svg(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="var(--wox-theme-icon-color)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h8M4 18h4m5-1h8"/></svg>"#,
+    )
+}
+
+pub fn action_detail_icon() -> WoxImage {
+    WoxImage::svg(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="var(--wox-theme-icon-color)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4v16h17M7 14l4-5 4 3 5-7"/></svg>"#,
+    )
+}
+
+pub fn action_position_icon() -> WoxImage {
+    WoxImage::svg(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="var(--wox-theme-icon-color)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 6.5l4 4M4 20h4l10.5-10.5a2.83 2.83 0 1 0-4-4L4 16v4z"/></svg>"#,
+    )
+}
+
+pub fn action_back_icon() -> WoxImage {
+    WoxImage::svg(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="var(--wox-theme-icon-color)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m10 5-7 7 7 7M3 12h18"/></svg>"#,
+    )
 }
 
 pub fn primary_hotkey(platform: &str, key: &str) -> String {
