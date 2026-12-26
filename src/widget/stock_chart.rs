@@ -3,9 +3,9 @@ use crate::history::{
     find_period, history_url, parse_history_series, HistoryPoint, PeriodSpec, DEFAULT_PERIOD,
     INTRADAY,
 };
-use crate::instruments::{finite_number, infer_instrument, Instrument};
+use crate::instruments::{finite_number, infer_instrument, Instrument, Market};
 use crate::presentation::{logo_url, price_symbol, signed_fixed};
-use crate::providers::{currency_for_market, ProviderId};
+use crate::providers::{currency_for_market, ProviderId, Quote};
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use wox_plugin::{
@@ -35,26 +35,66 @@ fn configured_period(settings: &HashMap<String, String>) -> PeriodSpec {
         .unwrap_or(DEFAULT_PERIOD)
 }
 
+#[derive(Clone, Copy)]
+struct DailyHeader {
+    price: f64,
+    percent: f64,
+}
+
 // Fetch each history range and each daily quote once across all widget instances.
 pub(super) fn snapshots(
     requests: &[WidgetRequest],
+    candidates: &[WidgetRequest],
+    fresh: HashMap<String, Quote>,
     fetch: impl FnOnce(&[String]) -> Vec<Result<String, String>>,
     translate: impl Fn(&str) -> String,
 ) -> Vec<WidgetSnapshot> {
     let mut cards = Vec::new();
     let mut urls = BTreeSet::new();
-    for req in requests.iter().filter(|r| r.widget_id == ID) {
+    if !requests.iter().any(|r| r.widget_id == ID) {
+        return Vec::new();
+    }
+    // Only this refresh's Yahoo regular-session quote can stand in for a
+    // chart header. A cached price or another exchange may have a different close.
+    // Drop the watchlist rows before downloading and parsing chart history.
+    let daily_quotes: HashMap<_, _> = fresh
+        .into_values()
+        .filter(|q| q.market == Market::Us && q.provider_id == ProviderId::Yahoo)
+        .filter_map(|q| {
+            let header = DailyHeader {
+                price: q.price,
+                percent: q.change_percent?,
+            };
+            Some((q.symbol, header))
+        })
+        .collect();
+    for (req, candidate) in requests
+        .iter()
+        .map(|r| (r, false))
+        .chain(candidates.iter().map(|r| (r, true)))
+        .filter(|(r, _)| r.widget_id == ID)
+    {
         let period = configured_period(&req.settings);
         let mut stocks = Vec::new();
         for stock in configured_stocks(&req.settings) {
             let symbol = ProviderId::Yahoo.symbol_for(&stock);
             let history = history_url(&symbol, period);
             let daily = history_url(&symbol, INTRADAY);
-            urls.insert(history.clone());
-            urls.insert(daily.clone());
-            stocks.push((stock, history, daily));
+            let header = if period == INTRADAY {
+                None
+            } else {
+                daily_quotes.get(symbol.as_str()).copied()
+            };
+            if !candidate {
+                // An intraday plot still needs its full series even with a fresh header.
+                urls.insert(history.clone());
+                if header.is_none() {
+                    urls.insert(daily.clone());
+                }
+            }
+            stocks.push((stock, history, daily, header));
         }
-        cards.push((&req.instance_id, stocks));
+        cards.push((&req.instance_id, stocks, candidate));
     }
     if cards.is_empty() {
         return Vec::new();
@@ -77,7 +117,17 @@ pub(super) fn snapshots(
     let stock_details = translate("widget_view_details");
     let unavailable = translate("quote_unavailable");
     let mut snapshots = Vec::new();
-    for (id, stocks) in cards {
+    for (id, stocks, candidate) in cards {
+        // An early snapshot is optional. Never advance its deadline on partial coverage.
+        if candidate
+            && (stocks.is_empty()
+                || stocks.iter().any(|(_, history, daily, header)| {
+                    !results.contains_key(history)
+                        || (header.is_none() && !results.contains_key(daily))
+                }))
+        {
+            continue;
+        }
         let mut card = WidgetSnapshot {
             instance_id: id.clone(),
             ..Default::default()
@@ -92,10 +142,10 @@ pub(super) fn snapshots(
         let mut actions = Vec::new();
         let mut has_quote = false;
         let multiple = stocks.len() > 1;
-        for (stock, history, daily) in stocks {
+        for (stock, history, daily, header) in stocks {
             let mut page = match results
                 .get(&history)
-                .and_then(|series| chart_page(&stock, series, results.get(&daily)))
+                .and_then(|series| chart_page(&stock, series, results.get(&daily), header))
             {
                 Some(page) => {
                     has_quote = true;
@@ -179,17 +229,19 @@ fn chart_page(
     stock: &Instrument,
     series: &ChartSeries,
     daily: Option<&ChartSeries>,
+    header: Option<DailyHeader>,
 ) -> Option<WidgetChartPage> {
     let quote = daily.unwrap_or(series);
-    let price = quote.points.last()?.price;
+    let price = header.map_or(quote.points.last()?.price, |q| q.price);
     let values: Vec<_> = series.points.iter().map(|p| p.price).collect();
     let previous = daily.and_then(|day| {
         ["previousClose", "chartPreviousClose"]
             .iter()
             .find_map(|key| finite_number(&day.meta[*key]).filter(|v| *v > 0.0))
     });
-    let percent = previous
-        .map(|close| (price - close) / close * 100.0)
+    let percent = header
+        .map(|q| q.percent)
+        .or_else(|| previous.map(|close| (price - close) / close * 100.0))
         .or_else(|| {
             if finite_number(&quote.meta["regularMarketPrice"]) == Some(price) {
                 finite_number(&quote.meta["regularMarketChangePercent"])
@@ -308,6 +360,12 @@ mod tests {
         ];
         let cards = snapshots(
             &requests,
+            &[
+                request("covered", "AAPL"),
+                request("uncovered", "MSFT"),
+                request("partial", "AAPL,MSFT"),
+            ],
+            HashMap::new(),
             |urls| {
                 assert_eq!(urls.len(), 6);
                 urls.iter().map(|url| {
@@ -340,6 +398,9 @@ mod tests {
             "url:https://financialmodelingprep.com/image-stock/AAPL.png"
         );
         assert_eq!(by_id["same"].chart, by_id["us"].chart);
+        assert_eq!(by_id["covered"].chart, by_id["us"].chart);
+        assert!(!by_id.contains_key("uncovered"));
+        assert!(!by_id.contains_key("partial"));
         assert_eq!(
             by_id["us"].chart.as_ref().unwrap()["props"]["values"],
             json!([55.0, 96.0, 98.0])
@@ -369,6 +430,8 @@ mod tests {
         let req = request("mixed", "tsla，700、aapl TSLA, 00700;600519 MSFT");
         let mut cards = snapshots(
             std::slice::from_ref(&req),
+            &[],
+            HashMap::new(),
             |urls| {
                 assert_eq!(urls.len(), 10);
                 urls.iter().map(|url| {
@@ -427,6 +490,65 @@ mod tests {
     }
 
     #[test]
+    fn watchlist_shares_only_fresh_matching_headers_and_never_supplies_plot_points() {
+        let mut quote = crate::providers::parse_yahoo_chart(
+            r#"{"chart":{"result":[{"meta":{"regularMarketPrice":110,"regularMarketChangePercent":10,"symbol":"AAPL"}}]}}"#,
+            "AAPL",
+            100,
+        )
+        .unwrap();
+        let mut day = request("day", "AAPL");
+        day.settings.insert("period".into(), "intraday".into());
+        for (source, change, reuse) in [
+            (ProviderId::Yahoo, Some(10.0), true),
+            (ProviderId::Tencent, Some(10.0), false),
+            (ProviderId::Yahoo, None, false),
+        ] {
+            quote.provider_id = source;
+            quote.change_percent = change;
+            let fresh = HashMap::from([("105.AAPL".into(), quote.clone())]);
+            let mut cards = snapshots(
+                &[request("year", "AAPL")],
+                &[day.clone(), request("duplicate", "AAPL")],
+                fresh,
+                |urls| {
+                    assert_eq!(urls.len(), if reuse { 1 } else { 2 });
+                    urls.iter()
+                        .map(|url| {
+                            if reuse {
+                                assert!(url.ends_with("range=1y&interval=1d"));
+                            }
+                            Ok(json!({"chart":{"result":[{"meta":{"regularMarketPrice":105,"previousClose":100}}]}}).to_string())
+                        })
+                        .collect()
+                },
+                str::to_owned,
+            );
+            assert_eq!(cards.len(), if reuse { 2 } else { 3 });
+            assert_eq!(cards.pop().unwrap().instance_id, "duplicate");
+            let header = cards[0].title_accessory.as_ref().unwrap();
+            assert_eq!(header[0].text, if reuse { "$110.00" } else { "$105.00" });
+            assert_eq!(header[1].text, if reuse { "+10.00%" } else { "+5.00%" });
+        }
+        quote.change_percent = Some(10.0);
+        let cards = snapshots(
+            &[day],
+            &[],
+            HashMap::from([("105.AAPL".into(), quote)]),
+            |urls| {
+                assert_eq!(urls.len(), 1);
+                assert!(urls[0].ends_with("range=1d&interval=5m"));
+                vec![Ok(json!({"chart":{"result":[{"timestamp":[1,2],"indicators":{"quote":[{"close":[100,110]}]},"meta":{"previousClose":100}}]}}).to_string())]
+            },
+            str::to_owned,
+        );
+        assert_eq!(
+            cards[0].chart.as_ref().unwrap()["props"]["values"],
+            json!([100.0, 110.0])
+        );
+    }
+
+    #[test]
     fn trend_line_tracks_the_daily_change() {
         let stock = infer_instrument("AAPL").unwrap();
         for (previous, color) in [
@@ -437,7 +559,7 @@ mod tests {
         ] {
             let body = json!({"chart":{"result":[{"meta":{"regularMarketPrice":100.0,"previousClose":previous}}]}});
             let series = ChartSeries::from_response(&body.to_string()).unwrap();
-            let card = chart_page(&stock, &series, Some(&series)).unwrap();
+            let card = chart_page(&stock, &series, Some(&series), None).unwrap();
             let chart = card.chart;
             let props = &chart["props"];
             assert_eq!(props["style"]["color"], color);
@@ -452,7 +574,7 @@ mod tests {
         let stock = infer_instrument("AAPL").unwrap();
         let body = json!({"chart":{"result":[{"meta":{"regularMarketPrice":100.0,"chartPreviousClose":50.0}}]}});
         let series = ChartSeries::from_response(&body.to_string()).unwrap();
-        let card = chart_page(&stock, &series, None).unwrap();
+        let card = chart_page(&stock, &series, None, None).unwrap();
         assert_eq!(
             serde_json::to_value(card).unwrap()["TitleAccessory"],
             json!([{"Text":"$100.00"}])
@@ -465,7 +587,7 @@ mod tests {
         assert_eq!(ProviderId::Yahoo.symbol_for(&stock), "BRK-B");
         let data = json!({"chart":{"result":[{"meta":{"regularMarketPrice":320.0}}]}});
         let series = ChartSeries::from_response(&data.to_string()).unwrap();
-        let card = chart_page(&stock, &series, Some(&series)).unwrap();
+        let card = chart_page(&stock, &series, Some(&series), None).unwrap();
         assert_eq!(card.title.as_deref(), Some("BRK.B"));
         assert_eq!(card.chart["props"]["values"], json!([320.0]));
         assert_eq!(

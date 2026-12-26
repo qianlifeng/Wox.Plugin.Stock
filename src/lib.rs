@@ -76,7 +76,6 @@ impl Default for SharedState {
 }
 
 pub struct StockPlugin {
-    background_allowed: bool,
     state: Arc<Mutex<SharedState>>,
     cache: Arc<Mutex<TtlCache>>,
     logo_cache: Arc<Mutex<HashMap<String, WoxImage>>>,
@@ -85,7 +84,6 @@ pub struct StockPlugin {
 impl Default for StockPlugin {
     fn default() -> Self {
         Self {
-            background_allowed: false,
             state: Arc::new(Mutex::new(SharedState::default())),
             cache: Arc::new(Mutex::new(TtlCache::new(QUOTE_TTL_SECS))),
             logo_cache: Arc::new(Mutex::new(HashMap::new())),
@@ -142,7 +140,6 @@ fn load_labels(ctx: &Context, api: &WoxApi, state: &Arc<Mutex<SharedState>>) -> 
         "empty_sub",
         "error_title",
         "quote_unavailable",
-        "source_eastmoney",
         "source_tencent",
         "source_yahoo",
         "source_binance",
@@ -730,6 +727,19 @@ fn render_visible_results(
     }
 }
 
+// A retired provider can leave an unreadable row in an otherwise valid cache.
+// Decode individual records only when the fast path fails.
+fn decode_quote_cache(data: &str) -> HashMap<String, Quote> {
+    if let Ok(quotes) = serde_json::from_str(data) {
+        return quotes;
+    }
+    serde_json::from_str::<HashMap<String, serde_json::Value>>(data)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(key, value)| Some((key, serde_json::from_value(value).ok()?)))
+        .collect()
+}
+
 fn load_persisted_watchlist_quotes(
     ctx: &Context,
     api: &WoxApi,
@@ -740,9 +750,7 @@ fn load_persisted_watchlist_quotes(
     if !res.success || !res.found || res.data.is_empty() {
         return;
     }
-    let Ok(parsed) = serde_json::from_str::<HashMap<String, Quote>>(&res.data) else {
-        return;
-    };
+    let parsed = decode_quote_cache(&res.data);
     let now = now_secs();
     let Ok(mut guard) = state.lock() else {
         return;
@@ -786,14 +794,14 @@ fn refresh_watchlist_quotes(
     api: &WoxApi,
     state: &Arc<Mutex<SharedState>>,
     cache: &Arc<Mutex<TtlCache>>,
-) {
+) -> HashMap<String, Quote> {
     let items = {
         let Ok(mut guard) = state.lock() else {
-            return;
+            return HashMap::new();
         };
         if guard.watchlist.is_empty() {
             guard.watchlist_quotes.clear();
-            return;
+            return HashMap::new();
         }
         guard.watchlist.clone()
     };
@@ -811,15 +819,42 @@ fn refresh_watchlist_quotes(
         format!("watchlist refresh count={} priced={priced}", items.len()),
     );
 
-    let live_keys: HashSet<String> = items.iter().map(instrument_key).collect();
-    let (visible_copy, watchlist, platform, tail_color, raw_query, visible_sort, query_ctx, persisted_snapshot) = {
+    let fresh = items
+        .iter()
+        .zip(quotes)
+        .filter_map(|(item, quote)| Some((instrument_key(item), quote?)))
+        .collect();
+    apply_watchlist_quotes(ctx, api, state, cache, &fresh, now);
+    fresh
+}
+
+// A partial response keeps the last price for missing instruments, while cards
+// can distinguish those cached rows from quotes obtained in the current pass.
+fn apply_watchlist_quotes(
+    ctx: &Context,
+    api: &WoxApi,
+    state: &Arc<Mutex<SharedState>>,
+    cache: &Arc<Mutex<TtlCache>>,
+    fresh: &HashMap<String, Quote>,
+    now: u64,
+) {
+    let (
+        visible_copy,
+        watchlist,
+        platform,
+        tail_color,
+        raw_query,
+        visible_sort,
+        query_ctx,
+        persisted_snapshot,
+    ) = {
         let Ok(mut guard) = state.lock() else {
             return;
         };
+        let live_keys: HashSet<String> = guard.watchlist.iter().map(instrument_key).collect();
         guard.watchlist_quotes.retain(|k, _| live_keys.contains(k));
-        for (inst, quote) in items.iter().zip(quotes) {
-            if let Some(q) = quote {
-                let key = instrument_key(inst);
+        for (key, q) in fresh {
+            if live_keys.contains(key) {
                 if let Ok(mut c) = cache.lock() {
                     c.set_quote(
                         crate::providers::quote_cache_key(q.provider_id, &q.symbol),
@@ -827,7 +862,7 @@ fn refresh_watchlist_quotes(
                         now,
                     );
                 }
-                guard.watchlist_quotes.insert(key, q);
+                guard.watchlist_quotes.insert(key.clone(), q.clone());
             }
         }
         let SharedState {
@@ -838,7 +873,10 @@ fn refresh_watchlist_quotes(
         } = &mut *guard;
         let persisted_snapshot = watchlist_quotes.clone();
         for row in visible_results.iter_mut() {
-            if watchlist.iter().any(|w| same_instrument(w, &row.instrument)) {
+            if watchlist
+                .iter()
+                .any(|w| same_instrument(w, &row.instrument))
+            {
                 if let Some(q) = watchlist_quotes.get(&instrument_key(&row.instrument)) {
                     row.quote = Some(q.clone());
                 }
@@ -878,7 +916,10 @@ fn refresh_watchlist_quotes(
                 .zip(&visible_copy)
                 .any(|(o, v)| !same_instrument(&o.instrument, &v.instrument));
         if order_changed {
-            api.refresh_query(publish_ctx, RefreshQueryParam::default().preserve_selected_index(true));
+            api.refresh_query(
+                publish_ctx,
+                RefreshQueryParam::default().preserve_selected_index(true),
+            );
             return;
         }
     }
@@ -925,7 +966,6 @@ fn cached_quote_for(
 
 impl WoxPlugin for StockPlugin {
     fn init(&mut self, ctx: &Context, api: &WoxApi, params: InitParams) -> PluginResult<()> {
-        self.background_allowed = params.background_allowed;
         let raw_wl = api.get_setting(ctx, SETTING_WATCHLIST);
         let watchlist = normalize_watchlist(&raw_wl);
         if let Ok(mut guard) = self.state.lock() {
@@ -1270,13 +1310,13 @@ impl WoxPlugin for StockPlugin {
         Ok(QueryResponse::from_results(results).with_refinements(vec![refinement]))
     }
 
-    fn get_widget_snapshots(
+    fn refresh(
         &mut self,
         ctx: &Context,
         api: &WoxApi,
-        option: wox_plugin::GetWidgetSnapshotsOption,
-    ) -> PluginResult<wox_plugin::GetWidgetSnapshotsResult> {
-        widget::snapshots(self, ctx, api, option)
+        option: wox_plugin::RefreshOption,
+    ) -> PluginResult<wox_plugin::RefreshResult> {
+        widget::refresh(self, ctx, api, option)
     }
 
     fn run_widget_action(
@@ -1294,13 +1334,6 @@ impl WoxPlugin for StockPlugin {
             api.change_query(ctx, query);
         }
         Ok(wox_plugin::RunWidgetActionResult { success })
-    }
-
-    fn on_scheduled(&mut self, ctx: &Context, api: &WoxApi, handler: &str) -> PluginResult<()> {
-        if handler == "refresh_watchlist" {
-            refresh_watchlist_quotes(ctx, api, &self.state, &self.cache);
-        }
-        Ok(())
     }
 
     fn restore_query_result(
@@ -1457,10 +1490,9 @@ export_wox_plugin!(StockPlugin);
 mod tests {
     use super::*;
     use crate::detail::{build_detail_tree, detail_labels, DetailState};
-    use crate::instruments::{infer_instrument, select_search_hits, EastMoneySuggestRow, Market};
+    use crate::instruments::{infer_instrument, Market};
     use crate::providers::{
-        parse_eastmoney_single, parse_exchange_time, parse_tencent_quotes, parse_yahoo_chart,
-        HttpFetcher, ProviderId,
+        parse_exchange_time, parse_tencent_quotes, parse_yahoo_chart, HttpFetcher, ProviderId,
     };
 
     struct MockFetcher {
@@ -1485,12 +1517,26 @@ mod tests {
         assert_eq!(raw["Runtime"], "WASM");
         assert_eq!(raw["Entry"], "wox_plugin_stock.wasm");
         assert_eq!(raw["Lifecycle"]["Mode"], "scheduled");
-        assert_eq!(raw["Lifecycle"]["Handler"], "refresh_watchlist");
+        assert!(raw["Lifecycle"].get("Handler").is_none());
+        assert_eq!(raw["MinWoxVersion"], "2.5.5");
+        assert!(raw["Features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["Name"] == "unifiedRefresh"));
         assert_eq!(raw["Lifecycle"]["IntervalSeconds"], 60);
         let tools = raw["PluginTools"].as_array().expect("PluginTools array");
         assert_eq!(tools.len(), 5);
         let net = raw["Permissions"]["Network"].as_array().unwrap();
-        assert_eq!(net.len(), 6);
+        assert_eq!(net.len(), 5);
+        for host in [
+            "smartbox.gtimg.cn",
+            "qt.gtimg.cn",
+            "query1.finance.yahoo.com",
+            "financialmodelingprep.com",
+        ] {
+            assert!(net.iter().any(|v| v.as_str() == Some(host)));
+        }
         assert!(net.iter().any(|v| v.as_str() == Some("data-api.binance.vision")));
         assert!(!net.iter().any(|v| v.as_str() == Some("www.okx.com")));
         for lang in ["en_US", "zh_CN"] {
@@ -1530,36 +1576,30 @@ mod tests {
         assert_eq!(infer_instrument("700").unwrap().code, "00700");
         assert_eq!(infer_instrument("aapl").unwrap().code, "AAPL");
 
-        let rows = vec![
-            EastMoneySuggestRow {
-                classify: "AStock".into(),
-                quote_id: "1.600519".into(),
-                code: "600519".into(),
-                name: "贵州茅台".into(),
-                pin_yin: "GZMT".into(),
-                security_type_name: "沪A".into(),
-            },
-            EastMoneySuggestRow {
-                classify: "HK".into(),
-                quote_id: "116.00700".into(),
-                code: "00700".into(),
-                name: "腾讯ETF".into(),
-                pin_yin: "TXETF".into(),
-                security_type_name: "ETF".into(),
-            },
-        ];
-        let hits = select_search_hits(&rows, "600519", MARKETS, 8);
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].code, "600519");
+        let old = normalize_watchlist(
+            r#"[{"market":"us","code":"AAPL","quoteId":"105.AAPL","avgCost":"100","shares":"5"}]"#,
+        );
+        assert!(same_instrument(&old[0], &infer_instrument("AAPL").unwrap()));
+        assert_eq!(instrument_key(&old[0]), "105.AAPL");
+        assert_eq!(old[0].avg_cost, "100");
+        assert_eq!(old[0].shares, "5");
     }
 
     #[test]
-    fn providers_parse_eastmoney_tencent_and_yahoo() {
-        let em = r#"{"rc":0,"data":{"f43":1700.5,"f57":"600519","f58":"贵州茅台","f169":12.5,"f170":0.74,"f86":1711954800}}"#;
-        let q = parse_eastmoney_single(em).unwrap();
-        assert_eq!(q.len(), 1);
-        assert!((q[0].price - 1700.5).abs() < 1e-6);
+    fn unreadable_provider_keeps_other_cached_quotes() {
+        let q = parse_tencent_quotes(r#"v_hk00700="100~Tencent~00700.HK~300";"#)
+            .pop()
+            .unwrap();
+        let mut retired = serde_json::to_value(&q).unwrap();
+        retired["provider_id"] = json!("retired");
+        let mixed = json!({"valid": q, "old": retired}).to_string();
+        let decoded = decode_quote_cache(&mixed);
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded["valid"].price, 300.0);
+    }
 
+    #[test]
+    fn providers_parse_tencent_and_yahoo() {
         let tx = r#"v_hk00700="100~腾讯控股~00700.HK~388.40~385.00~386.00~123456~~~~~~~~~~~~~~~~~~~~~~~~2025/04/01 16:08:00~3.40~0.88~390.00~384.00~~~~~~~";"#;
         let tq = parse_tencent_quotes(tx);
         assert_eq!(tq.len(), 1);
@@ -1574,9 +1614,8 @@ mod tests {
     }
 
     #[test]
-    fn fallback_and_badge_presentation_work() {
+    fn mainland_quote_and_badge_presentation_work() {
         let mut responses = HashMap::new();
-        responses.insert("push2delay.eastmoney.com".into(), Err("timeout".into()));
         responses.insert(
             "qt.gtimg.cn".into(),
             Ok(r#"v_sh600519="1~贵州茅台~600519~1650.00~1640.00~1642.00~10000~~~~~~~~~~~~~~~~~~~~~~~~20250401150000~10.00~0.61~1660.00~1635.00~~~~~~~";"#.into()),
@@ -1599,9 +1638,9 @@ mod tests {
             &fetcher,
             &mut failures,
         );
-        let q = out[0].as_ref().expect("tencent fallback quote");
+        let q = out[0].as_ref().expect("Tencent quote");
         assert_eq!(q.provider_id, ProviderId::Tencent);
-        assert_eq!(failures.len(), 1);
+        assert!(failures.is_empty());
 
         let labels = manifest_i18n_en();
         let badges = quote_badges(Some(&inst), Some(q), &labels);
@@ -1738,10 +1777,7 @@ mod tests {
     #[test]
     fn crypto_search_catalog_and_yahoo_disambiguation() {
         let mut responses = HashMap::new();
-        responses.insert(
-            "searchadapter.eastmoney.com".into(),
-            Ok(r#"{"QuotationCodeTable":{"Data":[{"Code":"BTC","Name":"Grayscale Bitcoin Mini Trust ETF","PinYin":"GBTC","Classify":"UsStock","QuoteID":"107.BTC","SecurityTypeName":"美股"}]}}"#.into()),
-        );
+        responses.insert("smartbox.gtimg.cn".into(), Ok(r#"v_hint="N";"#.into()));
         responses.insert(
             "query1.finance.yahoo.com/v1/finance/search?q=BONK".into(),
             Ok(r#"{"quotes":[{"quoteType":"CRYPTOCURRENCY","symbol":"BONK-USD","shortname":"Bonk USD"},{"quoteType":"CRYPTOCURRENCY","symbol":"BONK30674-USD","shortname":"Bonk on Base USD"},{"quoteType":"CRYPTOCURRENCY","symbol":"BABYBONK28801-USD","shortname":"Baby Bonk USD"}]}"#.into()),
@@ -1754,7 +1790,7 @@ mod tests {
         let mut cache = TtlCache::new(60);
         let mut failures = Vec::new();
 
-        // "BTC" returns Crypto BTC first, alongside Eastmoney US BTC (if not filtered as ETF).
+        // An exact local crypto symbol takes priority over stock suggestions.
         let btc_res = search_with_fallback("BTC", MARKETS, &mut cache, 100, &fetcher, &mut failures).unwrap();
         assert!(!btc_res.instruments.is_empty());
         assert_eq!(btc_res.instruments[0].market, Market::Crypto);

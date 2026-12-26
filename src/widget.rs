@@ -5,108 +5,75 @@ use crate::presentation::{
     format_fixed, logo_url, order_quote_rows, signed_fixed, POST_ICON_PATH, PRE_ICON_PATH,
     SORT_DEFAULT,
 };
-use crate::providers::{quotes_with_fallback, Quote, TtlCache, WoxHttpFetcher, QUOTE_TTL_SECS};
-use crate::{detail_query, now_secs, save_persisted_watchlist_quotes, StockPlugin};
+use crate::providers::{HttpFetcher, Quote, WoxHttpFetcher};
+use crate::{detail_query, refresh_watchlist_quotes, StockPlugin};
 use std::collections::HashMap;
 use wox_plugin::{
-    Context, GetWidgetSnapshotsOption, GetWidgetSnapshotsResult, PlainQuery, PluginResult,
-    RunWidgetActionOption, WidgetAction, WidgetItem, WidgetRequest, WidgetSnapshot, WidgetTextSpan,
-    WidgetTextTone, WoxApi,
+    Context, PlainQuery, PluginResult, RefreshOption, RefreshResult, RunWidgetActionOption,
+    WidgetAction, WidgetItem, WidgetRequest, WidgetSnapshot, WidgetTextSpan, WidgetTextTone,
+    WoxApi,
 };
 
 const WATCHLIST: &str = "watchlist";
 const OPEN_WATCHLIST: &str = "open-watchlist";
 
-// Fetch once for all due instances. Fall back per symbol when only part of a batch succeeds.
-pub(super) fn snapshots(
+// A schedule and any number of watchlist cards share one pricing pass.
+// Chart candidates can consume existing series but cannot add URLs.
+pub(super) fn refresh(
     plugin: &StockPlugin,
     ctx: &Context,
     api: &WoxApi,
-    option: GetWidgetSnapshotsOption,
-) -> PluginResult<GetWidgetSnapshotsResult> {
+    option: RefreshOption,
+) -> PluginResult<RefreshResult> {
+    let required: Vec<_> = option
+        .widgets
+        .into_iter()
+        .map(|item| item.request)
+        .collect();
+    let candidates: Vec<_> = option
+        .candidates
+        .into_iter()
+        .map(|item| item.request)
+        .collect();
+    let mut snapshots = Vec::new();
+    let mut fresh = HashMap::new();
+    if option.scheduled || required.iter().any(|r| r.widget_id == WATCHLIST) {
+        fresh = refresh_watchlist_quotes(ctx, api, &plugin.state, &plugin.cache);
+        let cards = required
+            .iter()
+            .chain(candidates.iter().filter(|_| !fresh.is_empty()))
+            .filter(|r| r.widget_id == WATCHLIST);
+        if cards.clone().next().is_some() {
+            let (instruments, previous, darwin) = {
+                let state = plugin.state.lock().map_err(|e| e.to_string())?;
+                (
+                    state.watchlist.clone(),
+                    state.watchlist_quotes.clone(),
+                    state.platform.eq_ignore_ascii_case("darwin"),
+                )
+            };
+            for request in cards {
+                snapshots.push(watchlist_card(
+                    &instruments,
+                    &fresh,
+                    &previous,
+                    false,
+                    request.clone(),
+                    darwin,
+                    |key| api.get_translation(ctx, key),
+                ));
+            }
+        }
+    }
     let fetcher = WoxHttpFetcher { ctx, api };
-    let mut snapshots = stock_chart::snapshots(
-        &option.instances,
-        |urls| fetcher.get_batch_text_with_timeout(urls, 2500),
+    snapshots.extend(stock_chart::snapshots(
+        &required,
+        &candidates,
+        fresh,
+        |urls| fetcher.get_batch_text(urls, 2500),
         |key| api.get_translation(ctx, key),
-    );
-    let instances: Vec<_> = option
-        .instances
-        .into_iter()
-        .filter(|r| r.widget_id == WATCHLIST)
-        .collect();
-    if !instances.is_empty() {
-        snapshots.extend(watchlist_snapshots(
-            plugin,
-            ctx,
-            api,
-            &option.reason,
-            instances,
-        )?);
-    }
-    Ok(GetWidgetSnapshotsResult { snapshots })
-}
-
-// The scheduled watchlist and homepage consume the same locally persisted quotes.
-fn watchlist_snapshots(
-    plugin: &StockPlugin,
-    ctx: &Context,
-    api: &WoxApi,
-    reason: &str,
-    instances: Vec<WidgetRequest>,
-) -> PluginResult<Vec<WidgetSnapshot>> {
-    let (instruments, previous, darwin) = {
-        let state = plugin.state.lock().map_err(|e| e.to_string())?;
-        (
-            state.watchlist.clone(),
-            state.watchlist_quotes.clone(),
-            state.platform.eq_ignore_ascii_case("darwin"),
-        )
-    };
-    // The scheduled task already polls the whole watchlist. With background operation
-    // disabled, the widget must refresh its own symbols even after loading a disk cache.
-    let use_scheduled = plugin.background_allowed && reason != "manual";
-    let requested: Vec<_> = instruments
-        .iter()
-        .filter(|inst| !use_scheduled || !previous.contains_key(&instrument_key(inst)))
-        .cloned()
-        .collect();
-    let quotes = quotes_with_fallback(
-        &requested,
-        &mut TtlCache::new(QUOTE_TTL_SECS),
-        now_secs(),
-        &WoxHttpFetcher { ctx, api },
-        &mut Vec::new(),
-    );
-    let fresh: HashMap<_, _> = requested
-        .iter()
-        .zip(quotes)
-        .filter_map(|(inst, quote)| Some((instrument_key(inst), quote?)))
-        .collect();
-    let cards = instances
-        .into_iter()
-        .map(|request| {
-            watchlist_card(
-                &instruments,
-                &fresh,
-                &previous,
-                use_scheduled,
-                request,
-                darwin,
-                |key| api.get_translation(ctx, key),
-            )
-        })
-        .collect();
-    if fresh.iter().any(|(key, q)| previous.get(key) != Some(q)) {
-        let persisted = {
-            let mut state = plugin.state.lock().map_err(|e| e.to_string())?;
-            state.watchlist_quotes.extend(fresh);
-            state.watchlist_quotes.clone()
-        };
-        save_persisted_watchlist_quotes(ctx, api, &persisted);
-    }
-
-    Ok(cards)
+    ));
+    Ok(RefreshResult { snapshots })
 }
 
 fn text_span(text: String) -> WidgetTextSpan {
@@ -326,17 +293,19 @@ pub(super) fn action_query(
 mod tests {
     use super::*;
     use crate::instruments::normalize_watchlist;
-    use crate::providers::parse_eastmoney_single;
+    use crate::providers::parse_yahoo_chart;
 
     #[test]
     fn watchlist_sort_is_per_instance_and_uses_fresh_and_cached_quotes() {
         let stocks = normalize_watchlist(
             r#"[{"market":"us","code":"AAPL","shares":"10","avgCost":"100"},{"market":"us","code":"AMD","shares":"1","avgCost":"10"},{"market":"us","code":"TSLA"}]"#,
         );
-        let mut a = parse_eastmoney_single(r#"{"rc":0,"data":{"f43":105,"f170":-1}}"#)
-            .unwrap()
-            .pop()
-            .unwrap();
+        let mut a = parse_yahoo_chart(
+            r#"{"chart":{"result":[{"meta":{"regularMarketPrice":105,"regularMarketChangePercent":-1}}]}}"#,
+            "AAPL",
+            0,
+        )
+        .unwrap();
         let fresh = HashMap::from([(instrument_key(&stocks[0]), a.clone())]);
         a.price = 20.0;
         a.change_percent = Some(2.0);
@@ -505,10 +474,12 @@ mod tests {
         let stocks = normalize_watchlist(
             r#"[{"market":"a","code":"600519"},{"market":"hk","code":"700"},{"market":"us","code":"AAPL"}]"#,
         );
-        let mut quote = parse_eastmoney_single(r#"{"rc":0,"data":{"f43":21.75,"f170":-1.5}}"#)
-            .unwrap()
-            .pop()
-            .unwrap();
+        let mut quote = parse_yahoo_chart(
+            r#"{"chart":{"result":[{"meta":{"regularMarketPrice":21.75,"regularMarketChangePercent":-1.5}}]}}"#,
+            "600519.SS",
+            0,
+        )
+        .unwrap();
         quote.name = "Company name".into();
         let mut previous = quote.clone();
         previous.change_percent = Some(1.5);

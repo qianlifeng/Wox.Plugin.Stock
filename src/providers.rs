@@ -1,8 +1,7 @@
 use crate::instruments::{
     finite_number, infer_instrument, instrument_key, is_valid_crypto_symbol, normalize_crypto_code,
     normalize_instrument, parse_explicit_crypto_pair, same_instrument, search_crypto_catalog,
-    select_search_hits, strip_yahoo_crypto_cmc_suffix, EastMoneySuggestRow, Instrument, Market,
-    RawInstrument, MAX_SEARCH_RESULTS,
+    strip_yahoo_crypto_cmc_suffix, Instrument, Market, RawInstrument, MAX_SEARCH_RESULTS,
 };
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -12,12 +11,16 @@ use wox_plugin::{Context, WoxApi};
 
 pub const QUOTE_TTL_SECS: u64 = 60;
 const REQUEST_TIMEOUT_MS: i32 = 8000;
+// Yahoo rejects the entire request when more than 20 symbols are supplied.
+const YAHOO_SPARK_LIMIT: usize = 20;
+// Interactive queries and widget-only refreshes can expire after 5 seconds.
+// Leave time for Chart to recover a stalled Spark batch.
+const SPARK_TIMEOUT_MS: i32 = 2500;
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ProviderId {
-    Eastmoney,
     Tencent,
     Yahoo,
     Binance,
@@ -26,7 +29,6 @@ pub enum ProviderId {
 impl ProviderId {
     pub fn as_str(self) -> &'static str {
         match self {
-            ProviderId::Eastmoney => "eastmoney",
             ProviderId::Tencent => "tencent",
             ProviderId::Yahoo => "yahoo",
             ProviderId::Binance => "binance",
@@ -35,7 +37,6 @@ impl ProviderId {
 
     pub fn label_key(self) -> &'static str {
         match self {
-            ProviderId::Eastmoney => "source_eastmoney",
             ProviderId::Tencent => "source_tencent",
             ProviderId::Yahoo => "source_yahoo",
             ProviderId::Binance => "source_binance",
@@ -44,7 +45,7 @@ impl ProviderId {
 
     pub fn markets(self) -> &'static [Market] {
         match self {
-            ProviderId::Eastmoney | ProviderId::Tencent => &[Market::A, Market::Hk, Market::Us],
+            ProviderId::Tencent => &[Market::A, Market::Hk, Market::Us],
             ProviderId::Yahoo => &[Market::Us, Market::Hk, Market::A, Market::Crypto],
             ProviderId::Binance => &[Market::Crypto],
         }
@@ -52,26 +53,6 @@ impl ProviderId {
 
     pub fn symbol_for(self, instrument: &Instrument) -> String {
         match self {
-            ProviderId::Eastmoney => {
-                if !instrument.quote_id.is_empty() {
-                    return instrument.quote_id.clone();
-                }
-                match instrument.market {
-                    Market::A => {
-                        if instrument.code.starts_with('6') || instrument.code.starts_with('9') {
-                            format!("1.{}", instrument.code)
-                        } else if instrument.code.starts_with('0')
-                            || instrument.code.starts_with('3')
-                        {
-                            format!("0.{}", instrument.code)
-                        } else {
-                            String::new()
-                        }
-                    }
-                    Market::Hk => format!("116.{}", instrument.code),
-                    Market::Us | Market::Crypto => String::new(),
-                }
-            }
             ProviderId::Tencent => match instrument.market {
                 Market::A => {
                     let prefix = if instrument.quote_id.starts_with("0.")
@@ -129,16 +110,6 @@ impl ProviderId {
 
     pub fn page_url(self, instrument: &Instrument) -> String {
         match self {
-            ProviderId::Eastmoney => match instrument.market {
-                Market::Hk => format!("https://quote.eastmoney.com/hk/{}.html", instrument.code),
-                Market::Us => format!("https://quote.eastmoney.com/us/{}.html", instrument.code),
-                Market::A => {
-                    let sym = self.symbol_for(instrument);
-                    let prefix = if sym.starts_with("0.") { "sz" } else { "sh" };
-                    format!("https://quote.eastmoney.com/{prefix}{}.html", instrument.code)
-                }
-                Market::Crypto => String::new(),
-            },
             ProviderId::Tencent => {
                 let sym = self.symbol_for(instrument);
                 if sym.is_empty() {
@@ -161,8 +132,11 @@ impl ProviderId {
 
 pub fn market_provider_order(market: Market) -> &'static [ProviderId] {
     match market {
-        Market::A | Market::Hk => &[ProviderId::Eastmoney, ProviderId::Tencent],
-        Market::Us => &[ProviderId::Eastmoney, ProviderId::Yahoo, ProviderId::Tencent],
+        // One Tencent batch covers a market. Only unresolved symbols need Yahoo.
+        Market::A | Market::Hk => &[ProviderId::Tencent, ProviderId::Yahoo],
+        // Yahoo includes regular and extended prices in one response. Query it
+        // once, then batch any misses without repeating the failed session lookup.
+        Market::Us => &[ProviderId::Yahoo, ProviderId::Tencent],
         Market::Crypto => &[ProviderId::Binance, ProviderId::Yahoo],
     }
 }
@@ -279,17 +253,9 @@ pub fn currency_for_market(market: Market) -> &'static str {
     }
 }
 
-fn currency_for_eastmoney_market(market_code: Option<f64>) -> &'static str {
-    match market_code.map(|v| v as i64) {
-        Some(116) => "HKD",
-        Some(105 | 106 | 107) => "USD",
-        _ => "CNY",
-    }
-}
-
 pub trait HttpFetcher {
     fn get_text(&self, url: &str) -> Result<String, String>;
-    fn get_batch_text(&self, urls: &[String]) -> Vec<Result<String, String>> {
+    fn get_batch_text(&self, urls: &[String], _timeout_ms: i32) -> Vec<Result<String, String>> {
         urls.iter().map(|u| self.get_text(u)).collect()
     }
 }
@@ -353,18 +319,7 @@ impl HttpFetcher for WoxHttpFetcher<'_> {
         }
     }
 
-    fn get_batch_text(&self, urls: &[String]) -> Vec<Result<String, String>> {
-        self.get_batch_text_with_timeout(urls, REQUEST_TIMEOUT_MS)
-    }
-}
-
-impl WoxHttpFetcher<'_> {
-    // Homepage snapshot calls have a shorter deadline than interactive chart requests.
-    pub fn get_batch_text_with_timeout(
-        &self,
-        urls: &[String],
-        timeout_ms: i32,
-    ) -> Vec<Result<String, String>> {
+    fn get_batch_text(&self, urls: &[String], timeout_ms: i32) -> Vec<Result<String, String>> {
         if urls.is_empty() {
             return Vec::new();
         }
@@ -470,75 +425,6 @@ pub fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + (day as i64) - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146097 + doe - 719468
-}
-
-pub fn parse_eastmoney_single(payload: &str) -> Result<Vec<Quote>, String> {
-    let body: serde_json::Value =
-        serde_json::from_str(payload).map_err(|e| format!("eastmoney json: {e}"))?;
-    if body.get("rc").and_then(|v| v.as_i64()) != Some(0) {
-        return Err("eastmoney quote failed".to_string());
-    }
-    let Some(data) = body.get("data").filter(|v| v.is_object()) else {
-        return Err("eastmoney quote failed".to_string());
-    };
-    if let Some(diff) = data.get("diff") {
-        let rows: Vec<&serde_json::Value> = if let Some(arr) = diff.as_array() {
-            arr.iter().collect()
-        } else if let Some(obj) = diff.as_object() {
-            obj.values().collect()
-        } else {
-            Vec::new()
-        };
-        let mut out = Vec::new();
-        for row in rows {
-            let Some(price) = finite_number(&row["f2"]).filter(|p| *p > 0.0) else {
-                continue;
-            };
-            let f13 = finite_number(&row["f13"]);
-            let f12 = row["f12"].as_str().unwrap_or_default();
-            let symbol = format!("{}.{}", f13.map(|v| v as i64).unwrap_or(0), f12);
-            if symbol.ends_with('.') {
-                continue;
-            }
-            out.push(Quote {
-                provider_id: ProviderId::Eastmoney,
-                symbol,
-                market: Market::A,
-                quote_id: String::new(),
-                code: f12.to_string(),
-                name: row["f14"].as_str().unwrap_or_default().to_string(),
-                price,
-                change: finite_number(&row["f4"]),
-                change_percent: finite_number(&row["f3"]),
-                currency: currency_for_eastmoney_market(f13).to_string(),
-                time: finite_number(&row["f124"]).map(|v| v.max(0.0) as u64).unwrap_or(0),
-                page_url: String::new(),
-                extended: None,
-            });
-        }
-        return Ok(out);
-    }
-
-    let Some(price) = finite_number(&data["f43"]).filter(|p| *p > 0.0) else {
-        return Ok(Vec::new());
-    };
-    let code = data["f57"].as_str().unwrap_or_default().to_string();
-    let name = data["f58"].as_str().unwrap_or_default().to_string();
-    Ok(vec![Quote {
-        provider_id: ProviderId::Eastmoney,
-        symbol: String::new(),
-        market: Market::A,
-        quote_id: String::new(),
-        code,
-        name,
-        price,
-        change: finite_number(&data["f169"]),
-        change_percent: finite_number(&data["f170"]),
-        currency: String::new(),
-        time: finite_number(&data["f86"]).map(|v| v.max(0.0) as u64).unwrap_or(0),
-        page_url: String::new(),
-        extended: None,
-    }])
 }
 
 pub fn parse_tencent_quotes(text: &str) -> Vec<Quote> {
@@ -653,6 +539,15 @@ pub fn parse_yahoo_chart(
         };
         return Err(msg.to_string());
     };
+    parse_yahoo_meta(meta, requested_symbol, now_secs)
+}
+
+// Chart and Spark expose the same pricing and trading-period fields under meta.
+fn parse_yahoo_meta(
+    meta: &serde_json::Value,
+    requested_symbol: &str,
+    now_secs: u64,
+) -> Result<Quote, String> {
     let price = finite_number(&meta["regularMarketPrice"])
         .filter(|p| *p > 0.0)
         .ok_or_else(|| "yahoo price missing".to_string())?;
@@ -660,7 +555,13 @@ pub fn parse_yahoo_chart(
     let prev_close = finite_number(&meta["chartPreviousClose"])
         .or_else(|| finite_number(&meta["previousClose"]));
     let change = finite_number(&meta["regularMarketChange"])
-        .or_else(|| if is_crypto { finite_number(&meta["fulldayChange"]) } else { None })
+        .or_else(|| {
+            if is_crypto {
+                finite_number(&meta["fulldayChange"])
+            } else {
+                None
+            }
+        })
         .or_else(|| prev_close.filter(|p| *p > 0.0).map(|p| price - p));
     let meta_sym = meta["symbol"].as_str().unwrap_or(requested_symbol);
     let symbol = if requested_symbol.is_empty() {
@@ -686,13 +587,21 @@ pub fn parse_yahoo_chart(
     Ok(Quote {
         provider_id: ProviderId::Yahoo,
         symbol,
-        market: if is_crypto { Market::Crypto } else { Market::Us },
+        market: if is_crypto {
+            Market::Crypto
+        } else {
+            Market::Us
+        },
         quote_id: String::new(),
         code,
         name,
         price,
         change,
-        change_percent: finite_number(&meta["regularMarketChangePercent"]),
+        // A one-day response may omit the percentage while still giving the close.
+        change_percent: finite_number(&meta["regularMarketChangePercent"]).or_else(|| {
+            let close = prev_close.filter(|v| *v > 0.0 && !is_crypto)?;
+            Some((price - close) / close * 100.0).filter(|v| v.is_finite())
+        }),
         currency: meta["currency"].as_str().unwrap_or("").to_string(),
         time: finite_number(&meta["regularMarketTime"])
             .map(|v| v.max(0.0) as u64)
@@ -809,11 +718,90 @@ fn yahoo_search_hit(hit: &serde_json::Value) -> Option<RawInstrument> {
     None
 }
 
-fn eastmoney_search_url(text: &str) -> String {
-    format!(
-        "https://searchadapter.eastmoney.com/api/suggest/get?input={}&type=14&count=30",
-        url_encode(text)
-    )
+fn tencent_search_url(text: &str) -> String {
+    format!("https://smartbox.gtimg.cn/s3/?t=all&q={}", url_encode(text))
+}
+
+// Smartbox returns a quoted string containing escaped names, not a JSON object.
+// Parse the string as data and admit only equity rows for the requested markets.
+fn parse_tencent_search_body(
+    body: &str,
+    query: &str,
+    markets: &[Market],
+) -> Result<Vec<Instrument>, String> {
+    let payload = body
+        .trim()
+        .trim_end_matches(';')
+        .strip_prefix("v_hint=")
+        .ok_or("invalid Tencent search response")?;
+    let rows: String = serde_json::from_str(payload).map_err(|e| e.to_string())?;
+    let mut exact = Vec::new();
+    let mut partial = Vec::new();
+    for row in rows.split('^') {
+        let mut fields = row.split('~');
+        let (Some(exchange), Some(symbol), Some(name), Some(pinyin), Some(kind)) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            continue;
+        };
+        let (market, code) = match (exchange, kind) {
+            ("sh" | "sz", "GP-A" | "GP-A-KCB" | "GP-A-CYB") => (Market::A, symbol),
+            ("hk", "GP") => (Market::Hk, symbol),
+            // Only the final suffix describes the exchange, e.g. brk.b.n.
+            ("us", "GP") => (
+                Market::Us,
+                symbol.rsplit_once('.').map_or(symbol, |(code, _)| code),
+            ),
+            _ => continue,
+        };
+        if !markets.contains(&market) || blocked_security(name) {
+            continue;
+        }
+        let Some(mut item) = infer_instrument(code).filter(|item| item.market == market) else {
+            continue;
+        };
+        if !name.is_empty() {
+            item.name = name.to_string();
+        }
+        let matches = item.code.eq_ignore_ascii_case(query)
+            || item.name.eq_ignore_ascii_case(query)
+            || pinyin.eq_ignore_ascii_case(query)
+            || (market == Market::Hk
+                && item.code.trim_start_matches('0') == query.trim_start_matches('0'));
+        if matches {
+            exact.push(item);
+        } else {
+            partial.push(item);
+        }
+    }
+    Ok(if exact.is_empty() { partial } else { exact })
+}
+
+fn blocked_security(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        "债",
+        "指数",
+        "基金",
+        "窝轮",
+        "牛熊",
+        "权证",
+        "界内证",
+        "notes",
+        "bond",
+        "warrant",
+        "preferred",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+        || lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|token| token == "etf")
+        || lower.ends_with("-r")
 }
 
 fn yahoo_search_url(text: &str) -> String {
@@ -821,14 +809,6 @@ fn yahoo_search_url(text: &str) -> String {
         "https://query1.finance.yahoo.com/v1/finance/search?q={}&quotesCount=10&newsCount=0&enableFuzzyQuery=false",
         url_encode(text)
     )
-}
-
-fn parse_eastmoney_search_body(body: &str, text: &str, markets: &[Market]) -> Result<Vec<Instrument>, String> {
-    let parsed: serde_json::Value =
-        serde_json::from_str(body).map_err(|e| format!("eastmoney search json: {e}"))?;
-    let rows: Vec<EastMoneySuggestRow> =
-        serde_json::from_value(parsed["QuotationCodeTable"]["Data"].clone()).unwrap_or_default();
-    Ok(select_search_hits(&rows, text, markets, MAX_SEARCH_RESULTS))
 }
 
 fn parse_yahoo_search_body(body: &str) -> Result<Vec<Instrument>, String> {
@@ -846,6 +826,104 @@ fn parse_yahoo_search_body(body: &str) -> Result<Vec<Instrument>, String> {
     Ok(hits)
 }
 
+// Borrow each record from the response so the WASM heap holds only one
+// decoded metadata tree at a time, even for a full batch.
+#[derive(Deserialize)]
+struct SparkResponse<'a> {
+    #[serde(borrow)]
+    spark: SparkRows<'a>,
+}
+
+#[derive(Deserialize)]
+struct SparkRows<'a> {
+    #[serde(borrow)]
+    result: Vec<&'a serde_json::value::RawValue>,
+}
+
+// Spark may reorder or omit symbols even on HTTP 200. Match each result to
+// its own batch and leave unresolved rows for the single-symbol Chart pass.
+fn fetch_yahoo_spark(symbols: &[&str], fetcher: &dyn HttpFetcher, now_secs: u64) -> Vec<Quote> {
+    let chunks = symbols.chunks(YAHOO_SPARK_LIMIT);
+    let urls: Vec<_> = chunks.clone()
+        .map(|chunk| {
+            let codes = chunk
+                .iter()
+                .map(|s| url_encode(s))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("https://query1.finance.yahoo.com/v7/finance/spark?symbols={codes}&range=1d&interval=1d&includePrePost=true")
+        })
+        .collect();
+    let mut quotes = Vec::new();
+    for (chunk, response) in chunks.zip(fetcher.get_batch_text(&urls, SPARK_TIMEOUT_MS)) {
+        let Ok(body) = response else { continue };
+        let Ok(data) = serde_json::from_str::<SparkResponse>(&body) else {
+            continue;
+        };
+        for raw in data.spark.result {
+            let Ok(row) = serde_json::from_str::<serde_json::Value>(raw.get()) else {
+                continue;
+            };
+            let Some(symbol) = row["symbol"].as_str() else {
+                continue;
+            };
+            let meta = &row["response"][0]["meta"];
+            if !chunk.contains(&symbol) || meta["symbol"].as_str() != Some(symbol) {
+                continue;
+            }
+            if let Ok(quote) = parse_yahoo_meta(meta, symbol, now_secs) {
+                quotes.push(quote);
+            }
+        }
+    }
+    quotes
+}
+
+// Each provider pass contains one market. Single lookups and non-US markets
+// keep their existing Chart requests without an extra network round trip.
+fn fetch_yahoo_quotes(
+    items: &[(Instrument, String)],
+    fetcher: &dyn HttpFetcher,
+    now_secs: u64,
+) -> Result<Vec<Quote>, String> {
+    let mut pending: Vec<_> = items.iter().map(|(_, s)| s.as_str()).collect();
+    let mut quotes = Vec::new();
+    if items.len() > 1 && items[0].0.market == Market::Us {
+        quotes = fetch_yahoo_spark(&pending, fetcher, now_secs);
+        let resolved: HashSet<_> = quotes.iter().map(|q| q.symbol.as_str()).collect();
+        pending.retain(|s| !resolved.contains(s));
+        if pending.is_empty() {
+            return Ok(quotes);
+        }
+    }
+    let urls: Vec<_> = pending
+        .iter()
+        .map(|sym| {
+            format!(
+                "https://query1.finance.yahoo.com/v8/finance/chart/{}?interval=1d&range=1d&includePrePost=true",
+                url_encode(sym)
+            )
+        })
+        .collect();
+    let mut first_err = None;
+    for (symbol, response) in pending
+        .into_iter()
+        .zip(fetcher.get_batch_text(&urls, REQUEST_TIMEOUT_MS))
+    {
+        match response.and_then(|body| parse_yahoo_chart(&body, symbol, now_secs)) {
+            Ok(quote) => quotes.push(quote),
+            Err(e) => {
+                first_err.get_or_insert(e);
+            }
+        }
+    }
+    if quotes.is_empty() {
+        Err(first_err.unwrap_or_else(|| "yahoo quote failed".to_string()))
+    } else {
+        Ok(quotes)
+    }
+}
+
 fn fetch_provider_quotes(
     provider: ProviderId,
     items: &[(Instrument, String)],
@@ -856,45 +934,6 @@ fn fetch_provider_quotes(
         return Ok(Vec::new());
     }
     match provider {
-        ProviderId::Eastmoney => {
-            let urls: Vec<String> = items
-                .iter()
-                .map(|(_, sym)| {
-                    format!(
-                        "https://push2delay.eastmoney.com/api/qt/stock/get?secid={}&invt=2&fltt=2&fields=f43,f44,f45,f46,f47,f48,f57,f58,f60,f86,f162,f168,f169,f170",
-                        url_encode(sym)
-                    )
-                })
-                .collect();
-            let responses = fetcher.get_batch_text(&urls);
-            let mut quotes = Vec::new();
-            let mut first_err: Option<String> = None;
-            for ((inst, sym), resp) in items.iter().zip(responses) {
-                match resp.and_then(|body| parse_eastmoney_single(&body)) {
-                    Ok(mut parsed) => {
-                        if let Some(mut q) = parsed.pop() {
-                            if q.price > 0.0 {
-                                q.symbol = sym.clone();
-                                if q.currency.is_empty() {
-                                    q.currency = currency_for_market(inst.market).to_string();
-                                }
-                                quotes.push(q);
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        if first_err.is_none() {
-                            first_err = Some(e);
-                        }
-                    }
-                }
-            }
-            if !quotes.is_empty() {
-                Ok(quotes)
-            } else {
-                Err(first_err.unwrap_or_else(|| "eastmoney quote failed".to_string()))
-            }
-        }
         ProviderId::Tencent => {
             let joined: String = items
                 .iter()
@@ -910,39 +949,15 @@ fn fetch_provider_quotes(
                 .collect();
             Ok(items
                 .iter()
-                .filter_map(|(_, sym)| by_sym.get(&sym.to_ascii_lowercase()).cloned())
+                .filter_map(|(_, sym)| {
+                    let mut quote = by_sym.get(&sym.to_ascii_lowercase())?.clone();
+                    // The outer lookup uses the exact requested symbol.
+                    quote.symbol = sym.clone();
+                    Some(quote)
+                })
                 .collect())
         }
-        ProviderId::Yahoo => {
-            let urls: Vec<String> = items
-                .iter()
-                .map(|(_, sym)| {
-                    format!(
-                        "https://query1.finance.yahoo.com/v8/finance/chart/{}?interval=1d&range=1d&includePrePost=true",
-                        url_encode(sym)
-                    )
-                })
-                .collect();
-            let responses = fetcher.get_batch_text(&urls);
-            let mut quotes = Vec::new();
-            let mut first_err: Option<String> = None;
-            for ((_, sym), resp) in items.iter().zip(responses) {
-                match resp.and_then(|body| parse_yahoo_chart(&body, sym, now_secs)) {
-                    Ok(q) if q.price > 0.0 => quotes.push(q),
-                    Ok(_) => {}
-                    Err(e) => {
-                        if first_err.is_none() {
-                            first_err = Some(e);
-                        }
-                    }
-                }
-            }
-            if !quotes.is_empty() {
-                Ok(quotes)
-            } else {
-                Err(first_err.unwrap_or_else(|| "yahoo quote failed".to_string()))
-            }
-        }
+        ProviderId::Yahoo => fetch_yahoo_quotes(items, fetcher, now_secs),
         ProviderId::Binance => {
             let urls: Vec<String> = items
                 .iter()
@@ -953,7 +968,7 @@ fn fetch_provider_quotes(
                     )
                 })
                 .collect();
-            let responses = fetcher.get_batch_text(&urls);
+            let responses = fetcher.get_batch_text(&urls, REQUEST_TIMEOUT_MS);
             let mut quotes = Vec::new();
             let mut first_err: Option<String> = None;
             for ((_, sym), resp) in items.iter().zip(responses) {
@@ -1031,155 +1046,81 @@ pub fn search_with_fallback(
         (Vec::new(), false)
     };
 
-    let need_eastmoney = !stock_markets.is_empty() && explicit_crypto.is_none();
-    let is_ascii_symbol_like = !trimmed.is_empty()
-        && trimmed.is_ascii()
-        && !trimmed.bytes().all(|b| b.is_ascii_digit());
-    let need_yahoo_for_crypto =
-        want_crypto && is_ascii_symbol_like && explicit_crypto.is_none() && !catalog_exact;
-
-    let lower_query = trimmed.to_ascii_lowercase();
-    let em_cache_key = if need_eastmoney {
-        let stock_key: Vec<&str> = stock_markets.iter().map(|m| m.as_str()).collect();
-        Some(format!(
-            "search:eastmoney:{}:{}",
-            stock_key.join(","),
-            lower_query
-        ))
-    } else {
-        None
-    };
-    let yahoo_cache_key = format!("search:yahoo:all:{lower_query}");
-
-    let mut em_hits: Option<Vec<Instrument>> = em_cache_key
-        .as_deref()
-        .and_then(|k| cache.get_search(k, now_secs));
-    let mut yahoo_all_hits: Option<Vec<Instrument>> = if need_yahoo_for_crypto {
-        cache.get_search(&yahoo_cache_key, now_secs)
-    } else {
-        None
-    };
-
-    let mut local_failures = Vec::new();
-    let fetch_em = need_eastmoney && em_hits.is_none();
-    let fetch_yahoo_now = need_yahoo_for_crypto && yahoo_all_hits.is_none();
-
-    if fetch_em && fetch_yahoo_now {
-        let urls = vec![eastmoney_search_url(trimmed), yahoo_search_url(trimmed)];
-        let mut resps = fetcher.get_batch_text(&urls).into_iter();
-        if let Some(em_resp) = resps.next() {
-            match em_resp.and_then(|b| parse_eastmoney_search_body(&b, trimmed, &stock_markets)) {
-                Ok(items) => {
-                    if let (Some(k), false) = (em_cache_key.as_ref(), items.is_empty()) {
-                        cache.set_search(k.clone(), items.clone(), now_secs);
-                    }
-                    em_hits = Some(items);
-                }
-                Err(err) => {
-                    let msg = format!("eastmoney: {err}");
-                    failures.push(msg.clone());
-                    local_failures.push(msg);
-                }
-            }
-        }
-        if let Some(yh_resp) = resps.next() {
-            match yh_resp.and_then(|b| parse_yahoo_search_body(&b)) {
-                Ok(items) => {
-                    if !items.is_empty() {
-                        cache.set_search(yahoo_cache_key.clone(), items.clone(), now_secs);
-                    }
-                    yahoo_all_hits = Some(items);
-                }
-                Err(err) => {
-                    let msg = format!("yahoo: {err}");
-                    failures.push(msg.clone());
-                    local_failures.push(msg);
-                }
-            }
-        }
-    } else {
-        if fetch_em {
+    let initial_failures = failures.len();
+    let want_stocks = !stock_markets.is_empty()
+        && explicit_crypto.is_none()
+        && !(catalog_exact && !trimmed.is_ascii());
+    let mut stock_hits = Vec::new();
+    let mut stock_provider = None;
+    if want_stocks {
+        let key = format!(
+            "search:tencent:{}:{}",
+            stock_markets
+                .iter()
+                .map(|m| m.as_str())
+                .collect::<Vec<_>>()
+                .join(","),
+            trimmed.to_ascii_lowercase()
+        );
+        if let Some(cached) = cache.get_search(&key, now_secs) {
+            stock_hits = cached;
+        } else {
             match fetcher
-                .get_text(&eastmoney_search_url(trimmed))
-                .and_then(|b| parse_eastmoney_search_body(&b, trimmed, &stock_markets))
-            {
-                Ok(items) => {
-                    if let (Some(k), false) = (em_cache_key.as_ref(), items.is_empty()) {
-                        cache.set_search(k.clone(), items.clone(), now_secs);
-                    }
-                    em_hits = Some(items);
-                }
-                Err(err) => {
-                    let msg = format!("eastmoney: {err}");
-                    failures.push(msg.clone());
-                    local_failures.push(msg);
-                }
-            }
-        }
-        if fetch_yahoo_now {
-            match fetcher
-                .get_text(&yahoo_search_url(trimmed))
-                .and_then(|b| parse_yahoo_search_body(&b))
+                .get_text(&tencent_search_url(trimmed))
+                .and_then(|body| parse_tencent_search_body(&body, trimmed, &stock_markets))
             {
                 Ok(items) => {
                     if !items.is_empty() {
-                        cache.set_search(yahoo_cache_key.clone(), items.clone(), now_secs);
+                        cache.set_search(key, items.clone(), now_secs);
                     }
-                    yahoo_all_hits = Some(items);
+                    stock_hits = items;
                 }
-                Err(err) => {
-                    let msg = format!("yahoo: {err}");
-                    failures.push(msg.clone());
-                    local_failures.push(msg);
-                }
+                Err(err) => failures.push(format!("tencent: {err}")),
             }
+        }
+        if !stock_hits.is_empty() {
+            stock_provider = Some(ProviderId::Tencent.as_str());
         }
     }
 
-    let mut stock_hits = em_hits.unwrap_or_default();
-    let mut stock_provider = if stock_hits.is_empty() {
-        None
-    } else {
-        Some(ProviderId::Eastmoney.as_str())
-    };
-
-    if stock_hits.is_empty()
-        && !stock_markets.is_empty()
-        && explicit_crypto.is_none()
-        && is_ascii_symbol_like
+    // One Yahoo result can cover both stock fallback and non-catalog crypto.
+    let need_crypto = want_crypto
+        && !catalog_exact
+        && !trimmed.bytes().all(|b| b.is_ascii_digit())
+        && stock_hits.is_empty();
+    let mut yahoo_all_hits = None;
+    if !trimmed.is_empty()
+        && trimmed.is_ascii()
+        && ((want_stocks && stock_hits.is_empty()) || need_crypto)
     {
-        if yahoo_all_hits.is_none() {
-            if let Some(cached) = cache.get_search(&yahoo_cache_key, now_secs) {
-                yahoo_all_hits = Some(cached);
-            } else {
-                match fetcher
-                    .get_text(&yahoo_search_url(trimmed))
-                    .and_then(|b| parse_yahoo_search_body(&b))
-                {
-                    Ok(items) => {
-                        if !items.is_empty() {
-                            cache.set_search(yahoo_cache_key.clone(), items.clone(), now_secs);
-                        }
-                        yahoo_all_hits = Some(items);
+        let key = format!("search:yahoo:all:{}", trimmed.to_ascii_lowercase());
+        if let Some(cached) = cache.get_search(&key, now_secs) {
+            yahoo_all_hits = Some(cached);
+        } else {
+            match fetcher
+                .get_text(&yahoo_search_url(trimmed))
+                .and_then(|body| parse_yahoo_search_body(&body))
+            {
+                Ok(items) => {
+                    if !items.is_empty() {
+                        cache.set_search(key, items.clone(), now_secs);
                     }
-                    Err(err) => {
-                        let msg = format!("yahoo: {err}");
-                        failures.push(msg.clone());
-                        local_failures.push(msg);
-                    }
+                    yahoo_all_hits = Some(items);
                 }
+                Err(err) => failures.push(format!("yahoo: {err}")),
             }
         }
-        if let Some(ref all) = yahoo_all_hits {
-            let yh_stocks: Vec<Instrument> = all
-                .iter()
-                .filter(|item| stock_markets.contains(&item.market))
-                .cloned()
-                .take(MAX_SEARCH_RESULTS)
-                .collect();
-            if !yh_stocks.is_empty() {
-                stock_hits = yh_stocks;
-                stock_provider = Some(ProviderId::Yahoo.as_str());
+        if stock_hits.is_empty() && want_stocks {
+            if let Some(hits) = &yahoo_all_hits {
+                stock_hits = hits
+                    .iter()
+                    .filter(|item| stock_markets.contains(&item.market))
+                    .take(MAX_SEARCH_RESULTS)
+                    .cloned()
+                    .collect();
+                if !stock_hits.is_empty() {
+                    stock_provider = Some(ProviderId::Yahoo.as_str());
+                }
             }
         }
     }
@@ -1272,8 +1213,8 @@ pub fn search_with_fallback(
             });
         }
     }
-    if !local_failures.is_empty() {
-        return Err(local_failures.join("; "));
+    if failures.len() > initial_failures {
+        return Err(failures[initial_failures..].join("; "));
     }
     Ok(SearchOutcome {
         provider_id: String::new(),
@@ -1336,6 +1277,9 @@ pub fn quotes_with_fallback(
                             q.provider_id = provider;
                             q.symbol = sym.clone();
                             q.market = inst.market;
+                            if q.currency.is_empty() {
+                                q.currency = currency_for_market(inst.market).to_string();
+                            }
                             q.quote_id = inst.quote_id.clone();
                             q.code = inst.code.clone();
                             if q.name.is_empty() {
@@ -1363,60 +1307,309 @@ pub fn quotes_with_fallback(
         }
     }
 
-    let mut out: Vec<Option<Quote>> = instruments
+    instruments
         .iter()
         .map(|inst| resolved.get(&instrument_key(inst)).cloned())
-        .collect();
-    attach_extended_hours(instruments, &mut out, now_secs, fetcher);
-    out
+        .collect()
 }
 
-pub fn attach_extended_hours(
-    instruments: &[Instrument],
-    quotes: &mut [Option<Quote>],
-    now_secs: u64,
-    fetcher: &dyn HttpFetcher,
-) {
-    let mut pending_indices = Vec::new();
-    let mut urls = Vec::new();
-    let mut seen_syms = HashSet::new();
-    for (idx, inst) in instruments.iter().enumerate() {
-        let Some(q) = quotes[idx].as_ref() else {
-            continue;
-        };
-        if inst.market == Market::Us && q.provider_id != ProviderId::Yahoo && q.extended.is_none() {
-            let sym = ProviderId::Yahoo.symbol_for(inst);
-            if !sym.is_empty() && seen_syms.insert(sym.clone()) {
-                pending_indices.push(idx);
-                urls.push(format!(
-                    "https://query1.finance.yahoo.com/v8/finance/chart/{}?interval=1d&range=1d&includePrePost=true",
-                    url_encode(&sym)
-                ));
+#[cfg(test)]
+mod quote_tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[derive(Default)]
+    struct CountingFetcher(RefCell<Vec<String>>);
+
+    impl HttpFetcher for CountingFetcher {
+        fn get_text(&self, url: &str) -> Result<String, String> {
+            self.0.borrow_mut().push(url.to_owned());
+            if url.contains("smartbox.gtimg.cn") {
+                return Ok(r#"v_hint="sh~600519~贵州茅台~gzmt~GP-A""#.into());
             }
+            if url.contains("/chart/300750.SZ?") {
+                return Ok(r#"{"chart":{"result":[{"meta":{"regularMarketPrice":200}}]}}"#.into());
+            }
+            if url.contains("/spark?symbols=AAPL,MSFT&") {
+                return Ok(r#"{"spark":{"result":[{"symbol":"AAPL","response":[{"meta":{"symbol":"AAPL","regularMarketPrice":110,"chartPreviousClose":100,"fulldayPrice":112}}]}]}}"#.into());
+            }
+            if url.contains("/chart/AAPL?") {
+                return Ok(r#"{"chart":{"result":[{"meta":{"regularMarketPrice":110,"chartPreviousClose":100,"fulldayPrice":112}}]}}"#.into());
+            }
+            if url.contains("qt.gtimg.cn") {
+                return Ok(
+                    r#"v_usmsft="1~Microsoft~MSFT~200";v_hk00700="100~Tencent~00700.HK~300";v_sh600519="1~Moutai~600519~100";"#
+                        .into(),
+                );
+            }
+            Err("EOF".into())
         }
     }
-    if urls.is_empty() {
-        return;
-    }
-    let responses = fetcher.get_batch_text(&urls);
-    for (idx, resp) in pending_indices.into_iter().zip(responses) {
-        let Ok(body) = resp else {
-            continue;
-        };
-        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&body) else {
-            continue;
-        };
-        let Some(meta) = parsed["chart"]["result"]
-            .as_array()
-            .and_then(|a| a.first())
-            .and_then(|r| r.get("meta"))
-        else {
-            continue;
-        };
-        if let Some(ext) = extended_session(meta, now_secs) {
-            if let Some(q) = quotes[idx].as_mut() {
-                q.extended = Some(ext);
-            }
+
+    #[test]
+    fn tencent_suggestions_decode_names_and_filter_markets_and_security_types() {
+        let body = r#"v_hint="sh~000847~指数~tx~ZS^hk~00700~\u817e\u8baf控股~txkg~GP^hk~01698~腾讯音乐~txyy~GP^us~test.n~腾讯ETF~txetf~GP";"#;
+        let markets = crate::instruments::MARKETS;
+        for query in ["txkg", "腾讯控股", "700", "00700"] {
+            let hits = parse_tencent_search_body(body, query, markets).unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].name, "腾讯控股");
+            assert_eq!(hits[0].quote_id, "116.00700");
         }
+        assert_eq!(
+            parse_tencent_search_body(body, "腾讯", markets)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(parse_tencent_search_body(body, "腾讯", &[Market::Us])
+            .unwrap()
+            .is_empty());
+        assert!(parse_tencent_search_body(r#"v_hint="N";"#, "x", markets)
+            .unwrap()
+            .is_empty());
+        assert!(parse_tencent_search_body("invalid", "x", markets).is_err());
+        let body = r#"v_hint="us~brk.b.n~Berkshire~bk~GP^us~nflx.oq~Netflix~nf~GP""#;
+        let hits = parse_tencent_search_body(body, "x", markets).unwrap();
+        assert_eq!(hits[0].code, "BRK.B");
+        assert_eq!(hits[1].code, "NFLX");
+    }
+
+    #[test]
+    fn tencent_search_reuses_pinyin_results_and_avoids_extra_lookups() {
+        let fetcher = CountingFetcher::default();
+        let mut cache = TtlCache::new(60);
+        for query in ["gzmt", "GZMT"] {
+            let hits = search_with_fallback(
+                query,
+                crate::instruments::MARKETS,
+                &mut cache,
+                42,
+                &fetcher,
+                &mut Vec::new(),
+            )
+            .unwrap();
+            assert_eq!(hits.provider_id, "tencent");
+            assert_eq!(hits.instruments[0].code, "600519");
+        }
+        assert_eq!(fetcher.0.borrow().len(), 1);
+    }
+
+    #[test]
+    fn mainland_quotes_use_tencent_then_yahoo_for_missing_symbols() {
+        let items = [
+            infer_instrument("600519").unwrap(),
+            infer_instrument("300750").unwrap(),
+        ];
+        let fetcher = CountingFetcher::default();
+        let out = quotes_with_fallback(
+            &items,
+            &mut TtlCache::new(60),
+            42,
+            &fetcher,
+            &mut Vec::new(),
+        );
+        assert_eq!(out[0].as_ref().unwrap().provider_id, ProviderId::Tencent);
+        let fallback = out[1].as_ref().unwrap();
+        assert_eq!(fallback.provider_id, ProviderId::Yahoo);
+        assert_eq!(fallback.market, Market::A);
+        assert_eq!(fallback.currency, "CNY");
+        let calls = fetcher.0.borrow();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[0].ends_with("q=sh600519,sz300750"));
+        assert!(calls[1].contains("/chart/300750.SZ?"));
+    }
+
+    #[test]
+    fn us_price_and_extended_session_share_one_request_and_only_missing_symbols_fall_back() {
+        let mut items = [
+            infer_instrument("AAPL").unwrap(),
+            infer_instrument("MSFT").unwrap(),
+        ];
+        for item in &mut items {
+            item.quote_id = format!("105.{}", item.code);
+        }
+        let fetcher = CountingFetcher::default();
+        let mut cache = TtlCache::new(60);
+        let quotes = quotes_with_fallback(&items, &mut cache, 100, &fetcher, &mut Vec::new());
+        let first = quotes[0].as_ref().unwrap();
+        assert_eq!(first.provider_id, ProviderId::Yahoo);
+        assert_eq!(first.price, 110.0);
+        assert_eq!(first.change_percent, Some(10.0));
+        assert_eq!(first.extended.as_ref().unwrap().price, 112.0);
+        assert_eq!(quotes[1].as_ref().unwrap().provider_id, ProviderId::Tencent);
+        let calls = fetcher.0.borrow();
+        assert_eq!(calls.len(), 3);
+        assert!(calls[0].contains("/spark?symbols=AAPL,MSFT&"));
+        assert!(calls[1].contains("/chart/MSFT?"));
+        assert!(calls[2].ends_with("q=usMSFT"));
+    }
+
+    // One script entry represents a complete network round, including concurrent requests.
+    struct ScriptedFetcher {
+        rounds: RefCell<std::collections::VecDeque<Vec<Result<String, String>>>>,
+        calls: RefCell<Vec<Vec<String>>>,
+    }
+
+    impl HttpFetcher for ScriptedFetcher {
+        fn get_text(&self, url: &str) -> Result<String, String> {
+            panic!("unexpected single request: {url}")
+        }
+
+        fn get_batch_text(&self, urls: &[String], timeout_ms: i32) -> Vec<Result<String, String>> {
+            if urls[0].contains("/spark?") {
+                assert_eq!(timeout_ms, 2500);
+            } else {
+                assert_eq!(timeout_ms, REQUEST_TIMEOUT_MS);
+            }
+            self.calls.borrow_mut().push(urls.to_vec());
+            let responses = self
+                .rounds
+                .borrow_mut()
+                .pop_front()
+                .expect("unexpected round");
+            assert_eq!(responses.len(), urls.len());
+            responses
+        }
+    }
+
+    #[test]
+    fn spark_chunks_in_parallel_and_maps_reordered_share_classes_to_original_rows() {
+        let codes = "AAPL MSFT TSLA NVDA AMD GOOG AMZN META GOOGL AVGO BRK.B TSM JPM V MA COST NFLX ORCL WMT DIS PFE INTC QQQ SPY PLTR";
+        let items: Vec<_> = codes
+            .split_whitespace()
+            .map(|c| infer_instrument(c).unwrap())
+            .collect();
+        let responses = items.chunks(20).map(|group| {
+            let rows: Vec<_> = group.iter().enumerate().rev().map(|(n, inst)| {
+                let sym = inst.code.replace('.', "-");
+                serde_json::json!({"symbol":sym,"response":[{"meta":{
+                    "symbol":sym,"regularMarketPrice":100+n,"regularMarketChangePercent":1.25,
+                    "regularMarketTime":90,"fulldayPrice":130,"fulldayChangePercent":2.5,
+                    "currentTradingPeriod":{"pre":{"start":95,"end":110},"regular":{"start":110,"end":200}}
+                }}]})
+            }).collect();
+            Ok(serde_json::json!({"spark":{"result":rows}}).to_string())
+        }).collect();
+        let fetcher = ScriptedFetcher {
+            rounds: RefCell::new([responses].into()),
+            calls: RefCell::default(),
+        };
+        let mut cache = TtlCache::new(60);
+        let out = quotes_with_fallback(&items, &mut cache, 100, &fetcher, &mut Vec::new());
+        for (i, quote) in out.iter().enumerate() {
+            let q = quote.as_ref().unwrap();
+            assert_eq!(q.code, items[i].code);
+            assert_eq!(q.price, (100 + i % 20) as f64);
+            assert_eq!(q.change_percent, Some(1.25));
+            assert_eq!(q.time, 90);
+            let pre = q.extended.as_ref().unwrap();
+            assert_eq!(pre.session, "pre");
+            assert_eq!(pre.change_percent, Some(2.5));
+        }
+        assert_eq!(
+            out,
+            quotes_with_fallback(&items, &mut cache, 101, &fetcher, &mut Vec::new())
+        );
+        let calls = fetcher.calls.borrow();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0][0].contains("symbols=AAPL,MSFT,TSLA,NVDA,AMD,GOOG,AMZN,META,GOOGL,AVGO,BRK-B,TSM,JPM,V,MA,COST,NFLX,ORCL,WMT,DIS&"));
+        assert!(calls[0][1]
+            .ends_with("symbols=PFE,INTC,QQQ,SPY,PLTR&range=1d&interval=1d&includePrePost=true"));
+    }
+
+    #[test]
+    fn chart_recovers_invalid_spark_rows_without_refetching_successes() {
+        let spark = r#"{"spark":{"result":[
+            {"symbol":"AAPL","response":[{"meta":{"symbol":"AAPL","regularMarketPrice":11}}]},
+            {"symbol":"MSFT","response":[{"meta":{"symbol":"MSFT","regularMarketPrice":0}}]},
+            {"symbol":"AMD","response":[{"meta":{"symbol":"TSLA","regularMarketPrice":88}}]},
+            {"symbol":"META","response":[]}
+        ]}}"#;
+        let items = ["AAPL", "MSFT", "AMD", "META"].map(|c| infer_instrument(c).unwrap());
+        let charts = [22, 33, 44].map(|price| {
+            Ok(
+                serde_json::json!({"chart":{"result":[{"meta":{"regularMarketPrice":price}}]}})
+                    .to_string(),
+            )
+        });
+        let fetcher = ScriptedFetcher {
+            rounds: RefCell::new([vec![Ok(spark.into())], charts.into()].into()),
+            calls: RefCell::default(),
+        };
+        let out = quotes_with_fallback(
+            &items,
+            &mut TtlCache::new(60),
+            100,
+            &fetcher,
+            &mut Vec::new(),
+        );
+        assert_eq!(
+            out.into_iter()
+                .map(|q| q.unwrap().price)
+                .collect::<Vec<_>>(),
+            [11., 22., 33., 44.]
+        );
+        let calls = fetcher.calls.borrow();
+        for (url, code) in calls[1].iter().zip(["MSFT", "AMD", "META"]) {
+            assert!(url.ends_with(&format!(
+                "/chart/{code}?interval=1d&range=1d&includePrePost=true"
+            )));
+        }
+    }
+
+    #[test]
+    fn failed_spark_batch_uses_chart_and_a_single_lookup_skips_spark() {
+        let items = ["AAPL", "MSFT"].map(|c| infer_instrument(c).unwrap());
+        let chart = Ok(r#"{"chart":{"result":[{"meta":{"regularMarketPrice":100}}]}}"#.to_string());
+        for error in [
+            Err("timeout".into()),
+            Ok("invalid".into()),
+            Ok(r#"{"spark":{"result":null}}"#.into()),
+        ] {
+            let fetcher = ScriptedFetcher {
+                rounds: RefCell::new(
+                    [vec![error], vec![chart.clone(); 2], vec![chart.clone()]].into(),
+                ),
+                calls: RefCell::default(),
+            };
+            for rows in [&items[..], &items[..1]] {
+                let quotes = quotes_with_fallback(
+                    rows,
+                    &mut TtlCache::new(60),
+                    100,
+                    &fetcher,
+                    &mut Vec::new(),
+                );
+                assert!(quotes.iter().all(Option::is_some));
+            }
+            let calls = fetcher.calls.borrow();
+            assert!(calls[0][0].contains("/spark?"));
+            assert!(calls[1][0].contains("/chart/AAPL?"));
+            assert!(calls[1][1].contains("/chart/MSFT?"));
+            assert_eq!(calls[1][0], calls[2][0]);
+        }
+    }
+
+    #[test]
+    fn hk_uses_one_batch_then_falls_back_only_for_missing_rows() {
+        let items = [
+            infer_instrument("00700").unwrap(),
+            infer_instrument("09988").unwrap(),
+        ];
+        let fetcher = CountingFetcher::default();
+        let out = quotes_with_fallback(
+            &items,
+            &mut TtlCache::new(60),
+            100,
+            &fetcher,
+            &mut Vec::new(),
+        );
+        assert_eq!(out[0].as_ref().unwrap().price, 300.0);
+        assert!(out[1].is_none());
+        let calls = fetcher.0.borrow();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[0].ends_with("q=hk00700,hk09988"));
+        assert!(calls[1].contains("/chart/9988.HK?"));
     }
 }
